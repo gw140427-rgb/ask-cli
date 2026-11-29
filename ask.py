@@ -13,6 +13,10 @@ v1.3.1: Neo-1 provider — the user's own fine-tuned model (EXAONE 4.0 1.2B
         LoRA) served by the local Ollama, selectable with /model neo-1.
 v1.3.2: Neo-1 Plus provider — the round-2 fine-tune (12,000 kullm-v2 rows
         + abstain data) as /model neo-1-plus, same local Ollama serving.
+v1.3.3: bug-fix release — provider default model fallback when the saved
+        config has no model, /model hops no longer lose the custom
+        endpoint/model, the config wizard keeps settings it does not ask
+        about, and the wizard can pick Claude / Neo-1 / Neo-1 Plus.
 """
 
 import argparse
@@ -33,7 +37,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime
 
-VERSION = "1.3.2"
+VERSION = "1.3.3"
 
 # ASK_HOME lets you move the whole config dir (used by tests and portable installs).
 CONFIG_DIR = os.path.expanduser(os.environ.get("ASK_HOME") or "~/.config/ask")
@@ -328,10 +332,20 @@ def load_config():
         else:
             warn(f"알 수 없는 제공자 '{one_line(provider, 40)}' — groq로 대체합니다.")
 
-    config["model"] = _clean_str(raw.get("model"), config["model"])
+    config["model"] = _clean_str(raw.get("model"))
+    if not config["model"]:
+        # No model saved: use the selected provider's default. The built-in
+        # default belongs to groq and would be sent to the wrong provider.
+        config["model"] = PROVIDERS.get(config["provider"], {}).get("default_model") or DEFAULT_CONFIG["model"]
     config["endpoint"] = _clean_str(raw.get("endpoint"), "")
     if not config["endpoint"]:
         config["endpoint"] = PROVIDERS.get(config["provider"], {}).get("endpoint", "")
+
+    # Where the custom provider was left, so /model can hop away and back.
+    for slot in ("custom_endpoint", "custom_model"):
+        value = _clean_str(raw.get(slot))
+        if value:
+            config[slot] = value
 
     # Per-provider key store so /model can hop between providers.
     keys = {}
@@ -391,6 +405,9 @@ def save_config(config, quiet=False):
     for key in ("temperature", "daily_limit", "timeout", "extra"):
         if key in config:
             data[key] = config[key]
+    for slot in ("custom_endpoint", "custom_model"):
+        if config.get(slot):
+            data[slot] = config[slot]
     ok = atomic_write_json(CONFIG_PATH, data, private=True)
     if ok and not quiet:
         print(paint("✓ 설정이 저장되었습니다: " + CONFIG_PATH, GREEN))
@@ -1077,9 +1094,18 @@ def switch_model(config, arg):
             has_key = bool(config.get("keys", {}).get(name) or os.environ.get(info["env_key"], "") or os.environ.get("ASK_API_KEY"))
             if not has_key:
                 raise AskError(f"{name} 키가 없습니다 — `ask --config` 로 넣은 뒤 다시 전환하세요.")
+        if config.get("provider") == "custom" and name != "custom":
+            # Stash the custom setup; hopping back must restore it instead of
+            # overwriting it with the provider just visited.
+            config["custom_endpoint"] = config.get("endpoint", "")
+            config["custom_model"] = config.get("model", "")
         config["provider"] = name
-        config["model"] = info["default_model"]
-        config["endpoint"] = config.get("endpoint") if name == "custom" else info["endpoint"]
+        if name == "custom":
+            config["model"] = config.get("custom_model") or info["default_model"]
+            config["endpoint"] = config.get("custom_endpoint") or config.get("endpoint", "")
+        else:
+            config["model"] = info["default_model"]
+            config["endpoint"] = info["endpoint"]
         config["api_key"] = config.get("keys", {}).get(name, "") or os.environ.get(info["env_key"], "")
         print(f"  {paint('✓ 제공자 전환:', GREEN)} {name} / {config['model']}")
     else:
@@ -1245,13 +1271,16 @@ def run_config_wizard():
     print(f"  {paint('1', CYAN, BOLD)}) Groq     — 초고속·무료 티어 (openai/gpt-oss-120b) {paint('추천', GREEN)}")
     print(f"  {paint('2', CYAN, BOLD)}) Gemini   — 구글 무료 티어 (gemini-4-hydrogen)")
     print(f"  {paint('3', CYAN, BOLD)}) OpenAI   — 유료 (gpt-6.1-sol)")
-    print(f"  {paint('4', CYAN, BOLD)}) DeepSeek — 유료·저렴 (deepseek-flash)")
-    print(f"  {paint('5', CYAN, BOLD)}) Ollama   — 로컬 모델, API 키 불필요 (qwen3.5:9b) {paint('로컬 우선', MAGENTA)}")
-    print(f"  {paint('6', CYAN, BOLD)}) 사용자 지정 — OpenAI 호환 엔드포인트 직접 입력")
+    print(f"  {paint('4', CYAN, BOLD)}) Claude   — 유료 (claude-fable-5-2)")
+    print(f"  {paint('5', CYAN, BOLD)}) DeepSeek — 유료·저렴 (deepseek-flash)")
+    print(f"  {paint('6', CYAN, BOLD)}) Ollama   — 로컬 모델, API 키 불필요 (qwen3.5:9b) {paint('로컬 우선', MAGENTA)}")
+    print(f"  {paint('7', CYAN, BOLD)}) Neo-1    — 내 모델 (로컬 Ollama, 키 불필요)")
+    print(f"  {paint('8', CYAN, BOLD)}) Neo-1 Plus — 내 모델 2회차 (로컬 Ollama, 키 불필요)")
+    print(f"  {paint('9', CYAN, BOLD)}) 사용자 지정 — OpenAI 호환 엔드포인트 직접 입력")
     print()
 
-    choice = prompt_input(paint("선택 [1-6] (기본: 1): ", BOLD), "1")
-    provider_map = {"1": "groq", "2": "gemini", "3": "openai", "4": "deepseek", "5": "ollama", "6": "custom"}
+    choice = prompt_input(paint("선택 [1-9] (기본: 1): ", BOLD), "1")
+    provider_map = {"1": "groq", "2": "gemini", "3": "openai", "4": "claude", "5": "deepseek", "6": "ollama", "7": "neo-1", "8": "neo-1-plus", "9": "custom"}
     provider = provider_map.get(choice, "groq")
     info = PROVIDERS[provider]
 
@@ -1265,8 +1294,8 @@ def run_config_wizard():
             raise AskError("http:// 또는 https:// 로 시작하는 URL이 필요합니다.")
         check_endpoint_security(endpoint)
         api_key = prompt_secret(paint("API 키 (없으면 그냥 Enter): ", BOLD))
-    elif provider == "ollama":
-        print(paint("  · Ollama는 내 기기에서 돌아갑니다 (무제한·키 없음).", DIM))
+    elif provider in ("ollama", "neo-1", "neo-1-plus"):
+        print(paint("  · 로컬 Ollama에서 돌아갑니다 (무제한·키 없음).", DIM))
     else:
         api_key = prompt_secret(paint(f"{info['label']} API 키 (나중에 넣어도 됩니다): ", BOLD))
         if not api_key:
@@ -1275,6 +1304,8 @@ def run_config_wizard():
     model = prompt_input(paint(f"모델 이름 (기본: {info['default_model']}): ", BOLD), info["default_model"])
     if provider == "ollama":
         print(paint(f"  · 미리 `ollama pull {model}` 로 모델을 받아 두세요.", DIM))
+    elif provider in ("neo-1", "neo-1-plus"):
+        print(paint(f"  · Ollama에 `{model}` 모델이 등록돼 있어야 합니다.", DIM))
 
     keys = dict(config.get("keys", {}))
     if api_key:
@@ -1287,6 +1318,13 @@ def run_config_wizard():
         "api_key": api_key or keys.get(provider, ""),
         "keys": keys,
     }
+    # Re-running the wizard must not wipe settings it never asked about.
+    for key in ("temperature", "daily_limit", "timeout", "extra", "custom_endpoint", "custom_model"):
+        if key in config:
+            new_config[key] = config[key]
+    if provider == "custom":
+        new_config["custom_endpoint"] = endpoint
+        new_config["custom_model"] = model
     save_config(new_config)
     return 0
 

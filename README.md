@@ -4,7 +4,7 @@
 > 터미널에서 한국어로 묻고, 바로 실행하는 가장 가벼운 AI 도구.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version: 1.3.0](https://img.shields.io/badge/version-1.3.0-blue.svg)](#)
+[![Version: 1.3.3](https://img.shields.io/badge/version-1.3.3-blue.svg)](#)
 [![Python 3.7+](https://img.shields.io/badge/python-3.7+-brightgreen.svg)](https://www.python.org/)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-success.svg)](#)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Termux%20%7C%20macOS%20%7C%20WSL-orange.svg)](#)
@@ -226,6 +226,13 @@ ask --config      # 5번 선택
 
 ## 🆕 변경 내역
 
+### v1.3.3 — 버그 수정
+**버그 수정**
+- 모델이 저장돼 있지 않은 설정에서, 제공자 기본 모델 대신 Groq 기본 모델(`openai/gpt-oss-120b`)이 엉뚱한 제공자로 전송되던 문제 수정
+- 채팅에서 `/model` 로 사용자 지정을 떠났다가 돌아오면 커스텀 엔드포인트·모델이 방문했던 제공자 값으로 덮여 사라지던 문제 수정 — 이제 원래 설정이 복원됩니다
+- `ask --config` 마법사를 다시 실행하면 `daily_limit`·`temperature`·`timeout` 같은 기존 설정이 지워지던 문제 수정
+- 설정 마법사에서 Claude·Neo-1·Neo-1 Plus를 고를 수 없던 문제 수정 (선택지 1-9로 확장)
+
 ### v1.3.2 — Neo-1 Plus 제공자 추가
 **신기능**
 - `neo-1-plus` 제공자 추가: 2회차 파인튜닝 모델 Neo-1 Plus(kullm-v2 12,000개 + "모르면 모른다" 데이터 72개, EXAONE 4.0 1.2B LoRA)를 로컬 Ollama에서 바로 골라 쓸 수 있습니다. 채팅에서 `/model neo-1-plus`, 키 없이·무제한 (`ollama create neo-1-plus` 로 등록된 모델이 필요합니다)
@@ -276,7 +283,7 @@ ask --config      # 5번 선택
 ```bash
 python3 -m py_compile ask.py     # 구문
 bash -n install.sh               # 설치 스크립트
-python3 ask.py --version         # 1.3.0
+python3 ask.py --version         # 1.3.3
 python3 ask.py --limits          # 게이지
 ask chat  <<< $'/limits\n/new\n/help\n/exit\n'
 ```
