@@ -4,7 +4,7 @@
 > 터미널에서 한국어로 묻고, 바로 실행하는 가장 가벼운 AI 도구.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version: 1.3.3](https://img.shields.io/badge/version-1.3.3-blue.svg)](#)
+[![Version: 1.3.4](https://img.shields.io/badge/version-1.3.4-blue.svg)](#)
 [![Python 3.7+](https://img.shields.io/badge/python-3.7+-brightgreen.svg)](https://www.python.org/)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-success.svg)](#)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Termux%20%7C%20macOS%20%7C%20WSL-orange.svg)](#)
@@ -226,6 +226,11 @@ ask --config      # 5번 선택
 
 ## 🆕 변경 내역
 
+### v1.3.4 — 버그 수정
+**버그 수정**
+- 일부 게이트웨이가 응답 본문을 문자열이 아닌 파트 배열(`[{"type": "text", "text": ...}]`)로 돌려주면, 답변 대신 파이썬 repr가 그대로 출력되던 문제 수정 — 텍스트 파트만 이어 붙여 표시합니다
+- 채팅에서 `/model` 로 제공자를 전환하면 시작 때는 적용되던 `ASK_API_KEY` 환경변수 폴백이 사라져 "API 키가 없습니다"로 요청이 막히던 문제 수정
+
 ### v1.3.3 — 버그 수정
 **버그 수정**
 - 모델이 저장돼 있지 않은 설정에서, 제공자 기본 모델 대신 Groq 기본 모델(`openai/gpt-oss-120b`)이 엉뚱한 제공자로 전송되던 문제 수정
@@ -283,7 +288,7 @@ ask --config      # 5번 선택
 ```bash
 python3 -m py_compile ask.py     # 구문
 bash -n install.sh               # 설치 스크립트
-python3 ask.py --version         # 1.3.3
+python3 ask.py --version         # 1.3.4
 python3 ask.py --limits          # 게이지
 ask chat  <<< $'/limits\n/new\n/help\n/exit\n'
 ```

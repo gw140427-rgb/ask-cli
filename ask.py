@@ -17,6 +17,10 @@ v1.3.3: bug-fix release — provider default model fallback when the saved
         config has no model, /model hops no longer lose the custom
         endpoint/model, the config wizard keeps settings it does not ask
         about, and the wizard can pick Claude / Neo-1 / Neo-1 Plus.
+v1.3.4: bug-fix release — answers that arrive as content parts
+        ([{"type": "text", ...}]) are joined into text instead of being
+        printed as a Python repr, and /model hops keep the ASK_API_KEY
+        fallback that startup applies.
 """
 
 import argparse
@@ -37,7 +41,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime
 
-VERSION = "1.3.3"
+VERSION = "1.3.4"
 
 # ASK_HOME lets you move the whole config dir (used by tests and portable installs).
 CONFIG_DIR = os.path.expanduser(os.environ.get("ASK_HOME") or "~/.config/ask")
@@ -781,6 +785,14 @@ def _network_chat(messages, config):
             content = message.get("content") or message.get("reasoning_content") or ""
         if not content and isinstance(choices[0].get("text"), str):
             content = choices[0]["text"]
+    if isinstance(content, list):
+        # Some gateways answer with content parts instead of a plain string:
+        # [{"type": "text", "text": "..."}, ...] — join the text, never repr it.
+        content = "".join(
+            part.get("text", "")
+            for part in content
+            if isinstance(part, dict) and isinstance(part.get("text"), str)
+        )
     if not isinstance(content, str):
         content = str(content)
     if not content.strip():
@@ -1082,7 +1094,7 @@ def switch_model(config, arg):
             if name == "custom":
                 continue
             mark = "←" if name == config.get("provider") else " "
-            key_note = "" if name in ("ollama", "neo-1", "neo-1-plus") else (" 키 있음" if config.get("keys", {}).get(name) or os.environ.get(info["env_key"], "") else " 키 필요")
+            key_note = "" if name in ("ollama", "neo-1", "neo-1-plus") else (" 키 있음" if config.get("keys", {}).get(name) or os.environ.get("ASK_API_KEY", "") or os.environ.get(info["env_key"], "") else " 키 필요")
             print(f"    {mark} {paint(name, CYAN)}: {info['default_model']}" + (paint(key_note, DIM) if key_note else ""))
         print()
         return config
@@ -1106,7 +1118,7 @@ def switch_model(config, arg):
         else:
             config["model"] = info["default_model"]
             config["endpoint"] = info["endpoint"]
-        config["api_key"] = config.get("keys", {}).get(name, "") or os.environ.get(info["env_key"], "")
+        config["api_key"] = config.get("keys", {}).get(name, "") or os.environ.get("ASK_API_KEY", "") or os.environ.get(info["env_key"], "")
         print(f"  {paint('✓ 제공자 전환:', GREEN)} {name} / {config['model']}")
     else:
         config["model"] = arg
