@@ -4,7 +4,7 @@
 > 터미널에서 한국어로 묻고, 바로 실행하는 가장 가벼운 AI 도구.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version: 1.3.4](https://img.shields.io/badge/version-1.3.4-blue.svg)](#)
+[![Version: 1.3.5](https://img.shields.io/badge/version-1.3.5-blue.svg)](#)
 [![Python 3.7+](https://img.shields.io/badge/python-3.7+-brightgreen.svg)](https://www.python.org/)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-success.svg)](#)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Termux%20%7C%20macOS%20%7C%20WSL-orange.svg)](#)
@@ -226,6 +226,31 @@ ask --config      # 5번 선택
 
 ## 🆕 변경 내역
 
+### v1.3.5 — 버그·보안 수정 (20건)
+**버그 수정**
+- `config.json`의 `timeout`·`daily_limit`에 무한대(inf) 값이 들어 있으면 시작할 때 `OverflowError`로 죽던 문제 수정 — 유한한 숫자만 받아들입니다
+- `temperature`에 inf나 범위(0~2) 밖의 값이 들어 있으면 그대로 API에 실려 나가던 문제 수정
+- `ask ""`처럼 빈 질문을 주면 빈 메시지가 그대로 API로 전송되던 문제 수정 — 이제 도움말을 보여줍니다
+- 깨진 URL(예: 닫히지 않은 IPv6 대괄호)이 엔드포인트면 파이썬 트레이스백이 그대로 노출되던 문제 수정 — 깔끔한 오류 메시지로 바뀝니다
+- `/history`로 세션 목록을 보기만 해도 손상된 세션 파일이 `.corrupt` 백업으로 이동해 목록에서 사라지던 부작용 수정
+- 응답 본문 크기에 상한이 없어 이상한 서버가 메모리를 무한히 먹을 수 있던 문제 수정 (16MB 상한)
+- 답이 최대 길이에서 잘려도(`finish_reason: length`) 아무 표시가 없던 문제 — 잘렸다는 경고가 뜹니다
+- 서버가 음수 토큰 수를 보고하면 사용량 합계가 음수로 밀리던 문제 수정
+- 클립보드 도구가 멈추면 자식 프로세스가 좀비로 남던 문제 수정 (타임아웃 시 종료)
+- 설정 마법사에서 1~9가 아닌 값을 넣으면 조용히 Groq로 진행되던 문제 — 경고를 띄웁니다
+- 응답 본문이 `{"text": ...}` 사전 형태면 repr가 출력되던 문제 수정
+- `/model` 전환 시 공백만 있는 환경변수 값을 "키 있음"으로 잘못 판단하던 문제 수정 (시작 때와 같은 규칙으로 통일)
+- 손상 파일 백업 이름이 초 단위라 같은 초에 두 파일이 손상되면 백업이 겹쳐 사라지던 문제 수정
+- 실행한 명령이 시그널로 종료되면 음수 종료 코드가 그대로 반환되던 문제 — 셸 관례(128+시그널)로 바꿉니다
+- 세션 파일에 문자열이 아닌 내용이 섞여 있으면 그 메시지가 그대로 API로 전송되던 문제 수정
+- 429 응답에 `Retry-After`가 있으면 재시도 안내 시간을 함께 보여줍니다
+
+**보안 수정**
+- 오류 메시지에 엔드포인트 URL이 그대로 찍혀, URL에 실린 사용자 정보(비밀번호)·쿼리 파라미터(API 키)가 노출되던 문제 수정 — 출력 전에 제거합니다
+- 모델이 만든 명령을 실행할 때 넘기는 환경변수에서 `*_TOKEN`, `*_SECRET`, `*_PASSWORD`, `AWS_SECRET_ACCESS_KEY` 같은 비밀 값도 제거합니다 (기존엔 `*_API_KEY` 계열만 제거)
+- `config.json`에 API 키가 들어 있는데 파일 권한이 느슨하면(다른 사용자가 읽을 수 있으면) 경고합니다
+- 모델이 만든 명령에 줄바꿈이 들어 있으면(여러 명령 동시 실행) 실행 전에 명시적으로 경고합니다
+
 ### v1.3.4 — 버그 수정
 **버그 수정**
 - 일부 게이트웨이가 응답 본문을 문자열이 아닌 파트 배열(`[{"type": "text", "text": ...}]`)로 돌려주면, 답변 대신 파이썬 repr가 그대로 출력되던 문제 수정 — 텍스트 파트만 이어 붙여 표시합니다
@@ -288,7 +313,7 @@ ask --config      # 5번 선택
 ```bash
 python3 -m py_compile ask.py     # 구문
 bash -n install.sh               # 설치 스크립트
-python3 ask.py --version         # 1.3.4
+python3 ask.py --version         # 1.3.5
 python3 ask.py --limits          # 게이지
 ask chat  <<< $'/limits\n/new\n/help\n/exit\n'
 ```

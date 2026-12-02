@@ -21,12 +21,28 @@ v1.3.4: bug-fix release — answers that arrive as content parts
         ([{"type": "text", ...}]) are joined into text instead of being
         printed as a Python repr, and /model hops keep the ASK_API_KEY
         fallback that startup applies.
+v1.3.5: bug + security sweep — non-finite config numbers (inf/NaN) no
+        longer crash startup or leak into requests, blank prompts never
+        reach the API, malformed endpoint URLs raise a clean error,
+        listing sessions no longer moves corrupt files, responses are
+        size-capped, truncated (length) answers warn, dict-shaped content
+        is unwrapped, negative usage counts are dropped, clipboard
+        helpers are killed on timeout, the wizard warns on a bad menu
+        pick, /model key detection ignores whitespace-only env vars,
+        corrupt backups get unique names, signal exits map to 128+n,
+        non-string history content is filtered, 429 hints show
+        Retry-After, error messages redact endpoint userinfo/query (API
+        keys ride there), the command environment strips *_TOKEN /
+        *_SECRET / *_PASSWORD and cloud secret names too, a loosely
+        permissioned config file warns, and multi-line model commands
+        warn before running.
 """
 
 import argparse
 import getpass
 import ipaddress
 import json
+import math
 import os
 import platform
 import re
@@ -41,7 +57,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime
 
-VERSION = "1.3.4"
+VERSION = "1.3.5"
 
 # ASK_HOME lets you move the whole config dir (used by tests and portable installs).
 CONFIG_DIR = os.path.expanduser(os.environ.get("ASK_HOME") or "~/.config/ask")
@@ -51,6 +67,7 @@ SESSION_DIR = os.path.join(CONFIG_DIR, "sessions")
 
 REQUEST_TIMEOUT = 30       # remote APIs
 LOCAL_TIMEOUT = 180        # local Ollama on a phone can think for a while
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024  # a chat answer is never this big; a broken server might try
 MAX_HISTORY = 24           # messages of context sent to the model
 MAX_SESSIONS = 50          # session files kept on disk
 MAX_USAGE_DAYS = 180
@@ -307,7 +324,7 @@ def read_json_dict(path):
             raise ValueError("최상위가 객체가 아님")
         return data
     except (json.JSONDecodeError, ValueError, UnicodeDecodeError, OSError) as e:
-        backup = f"{path}.corrupt-{int(time.time())}"
+        backup = f"{path}.corrupt-{time.time_ns()}"
         try:
             os.replace(path, backup)
             warn(f"{os.path.basename(path)} 파일이 손상되어 백업하고 기본값으로 시작합니다 ({one_line(e)}).")
@@ -364,6 +381,14 @@ def load_config():
     config["keys"] = keys
     config["api_key"] = keys.get(config["provider"], "")
 
+    if keys and os.name == "posix":
+        # The file holds API keys; say so if other users on this machine can read it.
+        try:
+            if os.path.exists(CONFIG_PATH) and os.stat(CONFIG_PATH).st_mode & 0o077:
+                warn("config.json 권한이 느슨해 다른 사용자가 API 키를 읽을 수 있습니다 — chmod 600 ~/.config/ask/config.json 을 권장합니다.")
+        except OSError:
+            pass
+
     # Env vars win only where nothing is stored.
     if not config["api_key"]:
         provider_env = PROVIDERS.get(config["provider"], {}).get("env_key", "")
@@ -373,12 +398,14 @@ def load_config():
         if env_key:
             config["api_key"] = env_key
 
-    for key in ("temperature",):
-        if isinstance(raw.get(key), (int, float)) and not isinstance(raw.get(key), bool):
-            config[key] = raw.get(key)
-    if isinstance(raw.get("daily_limit"), (int, float)) and not isinstance(raw.get("daily_limit"), bool):
+    # JSON numbers can be inf/NaN in Python's parser: int(inf) crashes startup
+    # and an inf temperature would be serialized straight into the request.
+    temperature = raw.get("temperature")
+    if _finite_num(temperature) and 0 <= temperature <= 2:
+        config["temperature"] = temperature
+    if _finite_num(raw.get("daily_limit")):
         config["daily_limit"] = int(raw["daily_limit"])
-    if isinstance(raw.get("timeout"), (int, float)) and not isinstance(raw.get("timeout"), bool):
+    if _finite_num(raw.get("timeout")) and raw["timeout"] > 0:
         config["timeout"] = int(raw["timeout"])
     if isinstance(raw.get("extra"), dict):
         config["extra"] = dict(raw["extra"])
@@ -425,7 +452,28 @@ def date_key(ts=None):
 
 
 def _num(value):
-    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+    # Counts and token totals are never negative; a buggy server field must
+    # not be able to push the day's totals below zero.
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+
+
+def _finite_num(value):
+    """A real, finite JSON number (rejects the inf/NaN Python's json accepts)."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def read_json_quiet(path):
+    """Read a JSON object with no side effects: never backs up or moves the file.
+
+    For read-only listings, where read_json_dict's corrupt-file quarantine
+    would silently make entries disappear just by looking at them.
+    """
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, UnicodeDecodeError):
+        return {}
 
 
 def empty_bucket():
@@ -601,6 +649,13 @@ def http_error_message(e, provider, model, endpoint):
         hint = f"모델 또는 엔드포인트를 찾을 수 없습니다 (모델: {model})"
     elif e.code == 429:
         hint = "요청 한도(rate limit)를 넘었습니다 — 잠시 뒤 다시 시도하세요"
+        retry_after = ""
+        try:
+            retry_after = (e.headers.get("Retry-After") or "").strip() if e.headers else ""
+        except Exception:
+            retry_after = ""
+        if retry_after.isdigit():
+            hint += f" (서버 안내: 약 {int(retry_after)}초 뒤 재시도)"
     elif e.code == 400 and ("model" in (detail or "").lower()):
         hint = f"모델 이름을 확인하세요 (모델: {model})"
     elif e.code >= 500:
@@ -631,13 +686,36 @@ def is_local_host(host):
     return address.is_loopback or address.is_private or address.is_link_local
 
 
+def redact_url(url):
+    """A URL safe to print: userinfo and the query string are stripped.
+
+    Gateways that take the key as ?key=... (or embed user:pass@) would
+    otherwise leak it into every error message that quotes the endpoint.
+    """
+    text = str(url)
+    try:
+        parts = urllib.parse.urlsplit(text)
+    except ValueError:
+        return one_line(text.split("?")[0], 80)
+    host = parts.hostname or ""
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    netloc = f"{host}:{port}" if port else host
+    return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+
+
 def check_endpoint_security(endpoint):
     """https anywhere; plain http only to localhost or a LAN address.
 
     Sending an API key over cleartext to a remote host leaks it to every router
     on the way, so a remote http:// endpoint is refused before any request.
     """
-    parts = urllib.parse.urlsplit(endpoint)
+    try:
+        parts = urllib.parse.urlsplit(endpoint)
+    except ValueError:
+        raise AskError(f"엔드포인트 URL 형식이 올바르지 않습니다: {redact_url(endpoint)}")
     scheme = (parts.scheme or "").lower()
     if scheme == "https":
         return
@@ -646,9 +724,9 @@ def check_endpoint_security(endpoint):
     if scheme == "http":
         raise AskError(
             "평문 http:// 는 localhost·LAN 주소에만 허용됩니다 — "
-            f"바깥 서버는 https:// 를, LAN 기기는 이름 대신 IP를 적으세요: {one_line(endpoint, 80)}"
+            f"바깥 서버는 https:// 를, LAN 기기는 이름 대신 IP를 적으세요: {redact_url(endpoint)}"
         )
-    raise AskError(f"엔드포인트는 https:// 또는 http:// 로 시작해야 합니다: {one_line(endpoint, 80)}")
+    raise AskError(f"엔드포인트는 https:// 또는 http:// 로 시작해야 합니다: {redact_url(endpoint)}")
 
 
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -676,7 +754,10 @@ HTTP_OPENER = urllib.request.build_opener(_SafeRedirectHandler)
 
 
 SECRET_ENV_NAMES = {"ASK_API_KEY", "ASK_API_TOKEN"}
-SECRET_ENV_SUFFIXES = ("_API_KEY", "_APIKEY", "_ACCESS_TOKEN", "_AUTH_TOKEN")
+SECRET_ENV_SUFFIXES = (
+    "_API_KEY", "_APIKEY", "_ACCESS_TOKEN", "_AUTH_TOKEN",
+    "_TOKEN", "_SECRET", "_PASSWORD", "_PRIVATE_KEY", "_CREDENTIALS",
+)
 
 
 def sanitized_command_env():
@@ -688,7 +769,10 @@ def sanitized_command_env():
     env = {}
     for name, value in os.environ.items():
         upper = name.upper()
-        if upper in SECRET_ENV_NAMES or upper.endswith(SECRET_ENV_SUFFIXES):
+        # _SECRET/_PASSWORD are matched anywhere: AWS_SECRET_ACCESS_KEY keeps
+        # its secret in the middle of the name, not at the end.
+        if upper in SECRET_ENV_NAMES or upper.endswith(SECRET_ENV_SUFFIXES) \
+                or "_SECRET" in upper or "_PASSWORD" in upper:
             continue
         env[name] = value
     return env
@@ -740,7 +824,7 @@ def _network_chat(messages, config):
 
     try:
         with HTTP_OPENER.open(req, timeout=timeout) as res:
-            raw = res.read().decode("utf-8", "replace")
+            raw_bytes = res.read(MAX_RESPONSE_BYTES + 1)
     except urllib.error.HTTPError as e:
         record_usage(provider, model, ok=False, prompt_chars=prompt_chars)
         raise AskError(http_error_message(e, provider, model, endpoint))
@@ -749,7 +833,7 @@ def _network_chat(messages, config):
         reason = getattr(e, "reason", e)
         if isinstance(reason, (socket.timeout, TimeoutError)):
             raise AskError(f"응답 시간 초과 ({timeout}초) — 네트워크를 확인하거나 config.json 의 \"timeout\" 을 늘리세요.")
-        raise AskError(f"네트워크 오류: {one_line(reason)} — {endpoint} 연결을 확인하세요.")
+        raise AskError(f"네트워크 오류: {one_line(reason)} — {redact_url(endpoint)} 연결을 확인하세요.")
     except (socket.timeout, TimeoutError):
         record_usage(provider, model, ok=False, prompt_chars=prompt_chars)
         raise AskError(f"응답 시간 초과 ({timeout}초) — 네트워크를 확인하세요.")
@@ -761,6 +845,11 @@ def _network_chat(messages, config):
     except Exception as e:
         record_usage(provider, model, ok=False, prompt_chars=prompt_chars)
         raise AskError(f"요청 실패: {one_line(e)}")
+
+    if len(raw_bytes) > MAX_RESPONSE_BYTES:
+        record_usage(provider, model, ok=False, prompt_chars=prompt_chars)
+        raise AskError(f"응답이 너무 큽니다 ({MAX_RESPONSE_BYTES // (1024 * 1024)}MB 초과) — 엔드포인트를 확인하세요: {redact_url(endpoint)}")
+    raw = raw_bytes.decode("utf-8", "replace")
 
     try:
         data = json.loads(raw)
@@ -793,11 +882,18 @@ def _network_chat(messages, config):
             for part in content
             if isinstance(part, dict) and isinstance(part.get("text"), str)
         )
+    if isinstance(content, dict):
+        # A few gateways wrap the text one level deeper: {"text": "..."}.
+        text = content.get("text")
+        content = text if isinstance(text, str) else ""
     if not isinstance(content, str):
-        content = str(content)
+        content = ""
     if not content.strip():
         record_usage(provider, model, ok=False, prompt_chars=prompt_chars)
         raise AskError(f"모델이 빈 응답을 돌려줬습니다 (모델: {model}) — /model 로 다른 모델을 시도해 보세요.")
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict) \
+            and choices[0].get("finish_reason") == "length":
+        warn("응답이 최대 길이에서 잘렸습니다 — 답이 중간에 끊겼을 수 있습니다.")
 
     usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
     record_usage(
@@ -887,11 +983,21 @@ def copy_to_clipboard(text):
     for tool, extra in candidates:
         if not shutil.which(tool):
             continue
+        proc = None
         try:
             proc = subprocess.Popen([tool] + extra, stdin=subprocess.PIPE)
             proc.communicate(input=text.encode("utf-8"), timeout=5)
             if proc.returncode == 0:
                 return True
+        except subprocess.TimeoutExpired:
+            # A hung clipboard helper must not linger as a zombie process.
+            if proc is not None:
+                try:
+                    proc.kill()
+                    proc.communicate()
+                except Exception:
+                    pass
+            continue
         except (OSError, subprocess.SubprocessError, ValueError):
             continue
     return False
@@ -938,6 +1044,9 @@ def single_shot(query, config, args):
     print(paint("│", CYAN) + f" {paint('질문:', BOLD)} {one_line(query, width - 8)}")
     print(paint("╰" + "─" * width + "╯", CYAN))
     print(f"  {paint('▶ 명령어:', BOLD)} {paint(cmd, GREEN, BOLD)}")
+    if "\n" in cmd:
+        # The UI presents this as one command; a multi-line one runs several.
+        print(f"  {paint('⚠ 줄바꿈이 포함되어 있어 여러 명령이 한 번에 실행됩니다. 내용을 꼭 확인하세요.', YELLOW)}")
     if exp:
         print(f"  {paint('ℹ️  설명:', DIM)} {exp}")
 
@@ -967,7 +1076,9 @@ def single_shot(query, config, args):
     sys.stdout.flush()
     try:
         # The model wrote this command; run it without any API key in its environment.
-        return subprocess.run(cmd, shell=True, env=sanitized_command_env()).returncode
+        returncode = subprocess.run(cmd, shell=True, env=sanitized_command_env()).returncode
+        # A signal kill comes back negative; shells report it as 128 + signal.
+        return 128 + (-returncode) if returncode < 0 else returncode
     except KeyboardInterrupt:
         print(paint("\n중단되었습니다.", YELLOW))
         return 130
@@ -1031,7 +1142,7 @@ def list_sessions(limit=10):
     items.sort(reverse=True)
     sessions = []
     for _mtime, path in items[:limit]:
-        data = read_json_dict(path)
+        data = read_json_quiet(path)
         if not data:
             continue
         messages = data.get("messages") if isinstance(data.get("messages"), list) else []
@@ -1094,7 +1205,7 @@ def switch_model(config, arg):
             if name == "custom":
                 continue
             mark = "←" if name == config.get("provider") else " "
-            key_note = "" if name in ("ollama", "neo-1", "neo-1-plus") else (" 키 있음" if config.get("keys", {}).get(name) or os.environ.get("ASK_API_KEY", "") or os.environ.get(info["env_key"], "") else " 키 필요")
+            key_note = "" if name in ("ollama", "neo-1", "neo-1-plus") else (" 키 있음" if config.get("keys", {}).get(name) or _clean_str(os.environ.get("ASK_API_KEY")) or _clean_str(os.environ.get(info["env_key"])) else " 키 필요")
             print(f"    {mark} {paint(name, CYAN)}: {info['default_model']}" + (paint(key_note, DIM) if key_note else ""))
         print()
         return config
@@ -1103,7 +1214,8 @@ def switch_model(config, arg):
         name = arg.lower()
         info = PROVIDERS[name]
         if name not in ("ollama", "custom", "neo-1", "neo-1-plus"):
-            has_key = bool(config.get("keys", {}).get(name) or os.environ.get(info["env_key"], "") or os.environ.get("ASK_API_KEY"))
+            # Same rule as load_config: a whitespace-only env value is no key.
+            has_key = bool(config.get("keys", {}).get(name) or _clean_str(os.environ.get(info["env_key"])) or _clean_str(os.environ.get("ASK_API_KEY")))
             if not has_key:
                 raise AskError(f"{name} 키가 없습니다 — `ask --config` 로 넣은 뒤 다시 전환하세요.")
         if config.get("provider") == "custom" and name != "custom":
@@ -1118,7 +1230,7 @@ def switch_model(config, arg):
         else:
             config["model"] = info["default_model"]
             config["endpoint"] = info["endpoint"]
-        config["api_key"] = config.get("keys", {}).get(name, "") or os.environ.get("ASK_API_KEY", "") or os.environ.get(info["env_key"], "")
+        config["api_key"] = config.get("keys", {}).get(name, "") or _clean_str(os.environ.get("ASK_API_KEY")) or _clean_str(os.environ.get(info["env_key"]))
         print(f"  {paint('✓ 제공자 전환:', GREEN)} {name} / {config['model']}")
     else:
         config["model"] = arg
@@ -1131,7 +1243,7 @@ def chat_turn(session, config, text):
     """One user turn: send, print, persist. Errors stay inside the chat."""
     env_info = detect_env()
     system = {"role": "system", "content": CHAT_SYSTEM_PROMPT.format(**env_info)}
-    history = [m for m in session["messages"] if isinstance(m, dict) and m.get("role") in ("user", "assistant")]
+    history = [m for m in session["messages"] if isinstance(m, dict) and m.get("role") in ("user", "assistant") and isinstance(m.get("content"), str)]
     messages = [system] + history[-MAX_HISTORY:] + [{"role": "user", "content": text}]
 
     if sys.stdout.isatty():
@@ -1293,6 +1405,8 @@ def run_config_wizard():
 
     choice = prompt_input(paint("선택 [1-9] (기본: 1): ", BOLD), "1")
     provider_map = {"1": "groq", "2": "gemini", "3": "openai", "4": "claude", "5": "deepseek", "6": "ollama", "7": "neo-1", "8": "neo-1-plus", "9": "custom"}
+    if choice not in provider_map:
+        warn(f"알 수 없는 선택 '{one_line(choice, 20)}' — 기본값 1번(Groq)으로 진행합니다.")
     provider = provider_map.get(choice, "groq")
     info = PROVIDERS[provider]
 
@@ -1397,11 +1511,13 @@ def main(argv=None):
     if chat_requested:
         return chat_loop(config, initial=" ".join(words).strip() or None)
 
-    if not words:
+    query = " ".join(words).strip()
+    if not query:
+        # `ask ""` used to send an empty user message to the API and bill it.
         parser.print_help()
         return 0
 
-    return single_shot(" ".join(words).strip(), config, args)
+    return single_shot(query, config, args)
 
 
 if __name__ == "__main__":
