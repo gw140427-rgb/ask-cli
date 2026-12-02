@@ -4,7 +4,7 @@
 > 터미널에서 한국어로 묻고, 바로 실행하는 가장 가벼운 AI 도구.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version: 1.3.5](https://img.shields.io/badge/version-1.3.5-blue.svg)](#)
+[![Version: 1.3.6](https://img.shields.io/badge/version-1.3.6-blue.svg)](#)
 [![Python 3.7+](https://img.shields.io/badge/python-3.7+-brightgreen.svg)](https://www.python.org/)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-success.svg)](#)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Termux%20%7C%20macOS%20%7C%20WSL-orange.svg)](#)
@@ -119,7 +119,7 @@ ask --config
 환경변수도 됩니다.
 
 ```bash
-export ASK_API_KEY="gsk_..."        # 어떤 제공자든 이 이름으로 넣을 수 있음
+export ASK_API_KEY="gsk_..."        # 기본 제공자(Groq) 전용 이름입니다. 다른 제공자의 키가 엉뚱한 API로 새지 않게, 다른 제공자는 아래 제공자별 이름을 쓰세요
 # export GROQ_API_KEY=... / GEMINI_API_KEY=... / OPENAI_API_KEY=... / DEEPSEEK_API_KEY=...
 export ASK_HOME="$HOME/.config/ask" # 설정 폴더를 옮길 때 (기본값 그대로면 불필요)
 ```
@@ -226,6 +226,38 @@ ask --config      # 5번 선택
 
 ## 🆕 변경 내역
 
+### v1.3.6 — 버그·보안 수정 (27건)
+**버그 수정**
+- 설정을 저장할 때 모르는 키(직접 넣은 메모, 새 버전이 쓴 설정 등)가 지워지던 문제 수정 — 관리 대상 키만 다시 씁니다
+- `daily_limit`에 음수가 들어 있으면 `--limits`에서 "제한 없음"으로 잘못 표시되던 문제 수정 — 음수는 무시합니다
+- 답변 본문이 비어 있고 추론(reasoning)만 있으면 추론 과정이 답변처럼 출력되던 문제 수정 — 빈 응답 오류로 처리합니다
+- 세션 ID가 밀리초 타임스탬프뿐이라 같은 밀리초에 `/new`를 두 번 하면 세션이 겹쳐 쓰이던 문제 수정 — 랜덤 접미사를 붙입니다
+- 세션 정리(prune)가 세션 폴더에 있는 다른 `.json` 파일까지 지우고, 세션 목록에도 남의 파일이 섞이던 문제 수정 — 세션 파일명 패턴으로만 한정합니다
+- 파이프로 채팅을 입력하면 Windows식 줄끝 문자(`\r`)가 메시지와 화면 표시에 섞이던 문제 수정
+- `/model custom`으로 처음 전환하면 현재 제공자의 엔드포인트가 커스텀 엔드포인트로 저장돼 굳어버리던 문제 수정 — 저장된 커스텀 엔드포인트만 복원합니다
+- 엔드포인트 주소의 스킴을 `HTTPS://`처럼 대문자로 쓰면 거부하던 문제 수정
+- `usage.json` 내부 구조(합계·제공자별 버킷)가 깨져 있으면 사용량 기록이 매번 경고와 함께 건너뛰어지던 문제 수정 — 깨진 버킷은 빈 값으로 고쳐서 기록합니다
+- `config.json`의 `keys`에 제공자 이름을 대소문자 다르게 적으면(`Groq` 등) 키를 찾지 못하던 문제 수정
+- 모델 이름에 공백이 들어가도 그대로 저장·전송되던 문제 수정 — 설정 로드·`/model`·설정 마법사에서 거부합니다
+- `ask -c chat`으로 실행하면 `chat`이라는 단어가 첫 메시지로 전송되던 문제 수정
+- 명령 해설(breakdown)의 설명이 문자열이 아닌 형태(배열 등)로 오면 파이썬 repr가 그대로 출력되던 문제 수정
+- 오류 메시지에 IPv6 엔드포인트를 표시할 때 대괄호가 빠져 깨진 URL로 보이던 문제 수정
+- Windows 편집기로 저장해 BOM이 붙은 `config.json`을 손상 파일로 취급해 백업으로 치워버리던 문제 수정
+- `config.json`의 `provider`가 문자열이 아닌 값이면 시작할 때 트레이스백으로 죽던 문제 수정
+- 세션 파일의 `updated`가 문자열이 아니면 `/history`가 죽던 문제 수정
+- 모델이 만든 명령이 사용자의 셸(zsh·fish 등)이 아닌 `/bin/sh`로 실행돼 셸 문법이 깨지던 문제 수정 — `$SHELL`로 실행합니다 (Termux처럼 `/bin/sh`가 없는 환경 포함)
+- 세션 폴더 자리가 파일로 막혀 있으면 저장 실패가 예외로 터져 채팅이 종료되던 문제 수정 — 경고만 띄웁니다
+- 설정 저장이 실패해도 설정 마법사와 `/model` 전환이 성공한 것처럼 표시하던 문제 수정
+- 설치 경로에 같은 이름의 폴더가 있으면 설치 파일이 그 폴더 안으로 들어가버리던 문제 수정 (install.sh)
+
+**보안 수정**
+- `ASK_API_KEY`가 어떤 제공자에서든 폴백으로 쓰여, 한 제공자의 키가 다른 제공자의 API로 전송될 수 있던 문제 수정 — 기본 제공자(Groq) 전용으로 제한하고 제공자별 환경변수(`OPENAI_API_KEY` 등)를 우선합니다
+- 모델이 만든 명령의 실행 환경에서 `AWS_ACCESS_KEY_ID`, `*_ACCESS_KEY` 같은 이름의 비밀 값이 제거되지 않던 문제 수정
+- `API_KEY`·`TOKEN`·`PASSWORD`·`PRIVATE_KEY`처럼 접두사 없는 단독 이름의 비밀 환경변수도 제거합니다 (`*_KEY` 접미사 포함)
+- 위험한 명령(`mkfs`, `dd of=/dev/…`, `rm -rf /`, `chmod -R 777 /`, 포크 폭탄)도 `-y`를 주면 확인 없이 실행되던 문제 수정 — 코드에서 패턴을 검사해 항상 확인을 받습니다 (특정 폴더 대상 `rm -rf` 같은 정상 정리는 걸리지 않습니다)
+- 모델이 만든 명령에 제어문자(`\r`·이스케이프 시퀀스)가 있으면 확인 화면의 표시를 덮어써서 실제 명령을 숨길 수 있던 문제 수정 — 제어문자를 공백으로 바꿔 표시하고 경고합니다
+- `install.sh`가 받는 파일을 첫 줄과 문자열만으로 검사하던 문제 수정 — 저장소의 `ask.py.sha256`과 체크섬을 대조하고, 다르면 설치를 중단합니다
+
 ### v1.3.5 — 버그·보안 수정 (20건)
 **버그 수정**
 - `config.json`의 `timeout`·`daily_limit`에 무한대(inf) 값이 들어 있으면 시작할 때 `OverflowError`로 죽던 문제 수정 — 유한한 숫자만 받아들입니다
@@ -313,7 +345,7 @@ ask --config      # 5번 선택
 ```bash
 python3 -m py_compile ask.py     # 구문
 bash -n install.sh               # 설치 스크립트
-python3 ask.py --version         # 1.3.5
+python3 ask.py --version         # 1.3.6
 python3 ask.py --limits          # 게이지
 ask chat  <<< $'/limits\n/new\n/help\n/exit\n'
 ```

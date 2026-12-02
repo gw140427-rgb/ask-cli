@@ -36,6 +36,24 @@ v1.3.5: bug + security sweep — non-finite config numbers (inf/NaN) no
         *_SECRET / *_PASSWORD and cloud secret names too, a loosely
         permissioned config file warns, and multi-line model commands
         warn before running.
+v1.3.6: bug + security sweep — ASK_API_KEY no longer leaks to other
+        providers (it belongs to the default provider only), the command
+        environment also strips *_ACCESS_KEY* and bare secret names,
+        dangerous commands (mkfs, dd of=/dev/, rm -rf /, ...) always ask
+        even with -y, control characters in a displayed command are
+        blanked so the confirmation cannot be spoofed, save_config keeps
+        keys it does not manage, negative daily_limit is dropped,
+        reasoning_content is never shown as the answer, session ids get
+        a random suffix, session prune/list ignore foreign .json files,
+        CRLF pipe input is cleaned, /model custom no longer borrows the
+        current endpoint, endpoint schemes are case-insensitive, corrupt
+        usage buckets heal instead of skipping every record, saved key
+        names match case-insensitively, model names with spaces are
+        rejected, `ask -c chat` sends no phantom first message, BOM
+        configs load instead of being quarantined, non-string config and
+        session fields no longer crash, commands run in the user's own
+        shell, and a failed save warns instead of crashing or pretending
+        success.
 """
 
 import argparse
@@ -46,6 +64,7 @@ import math
 import os
 import platform
 import re
+import secrets
 import shutil
 import socket
 import subprocess
@@ -57,7 +76,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime
 
-VERSION = "1.3.5"
+VERSION = "1.3.6"
 
 # ASK_HOME lets you move the whole config dir (used by tests and portable installs).
 CONFIG_DIR = os.path.expanduser(os.environ.get("ASK_HOME") or "~/.config/ask")
@@ -70,6 +89,9 @@ LOCAL_TIMEOUT = 180        # local Ollama on a phone can think for a while
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024  # a chat answer is never this big; a broken server might try
 MAX_HISTORY = 24           # messages of context sent to the model
 MAX_SESSIONS = 50          # session files kept on disk
+# Session files are named by new_session(); anything else in the folder
+# (notes, backups the user parked there) is not ours to list or delete.
+SESSION_FILE_RE = re.compile(r"^\d{8}-\d{6}-\d{3}(-[0-9a-f]+)?\.json$")
 MAX_USAGE_DAYS = 180
 
 # --- ANSI -------------------------------------------------------------------
@@ -264,6 +286,17 @@ def one_line(text, limit=220):
     return flat if len(flat) <= limit else flat[:limit] + "…"
 
 
+def _display_safe(text):
+    """Text safe to print in the confirmation UI: control characters blanked.
+
+    A model-proposed command carrying \r or escape sequences could rewrite
+    the terminal line it is printed on and hide its real content behind the
+    confirmation prompt. Newlines survive (multi-line commands already get
+    their own warning); every other C0/DEL character becomes a space.
+    """
+    return re.sub(r"[\x00-\x09\x0b-\x1f\x7f]", " ", str(text))
+
+
 def ensure_private_dir(path):
     """Config and session folders hold API keys and chat logs — keep them 0700."""
     ensure_dir(path)
@@ -281,10 +314,16 @@ def atomic_write_json(path, data, private=False):
     for the moment between open() and chmod().
     """
     folder = os.path.dirname(path) or "."
-    if private:
-        ensure_private_dir(folder)
-    else:
-        ensure_dir(folder)
+    try:
+        if private:
+            ensure_private_dir(folder)
+        else:
+            ensure_dir(folder)
+    except AskError as e:
+        # A blocked folder (e.g. a file sitting where the sessions dir should
+        # be) is a failed save, not a crash: callers rely on the False return.
+        warn(f"저장 실패: {os.path.basename(path)} ({one_line(e)})")
+        return False
     tmp = f"{path}.tmp{os.getpid()}"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     if hasattr(os, "O_NOFOLLOW"):
@@ -318,7 +357,8 @@ def read_json_dict(path):
     if not os.path.exists(path):
         return {}
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        # utf-8-sig: a BOM saved by a Windows editor is not corruption.
+        with open(path, "r", encoding="utf-8-sig") as f:
             data = json.load(f)
         if not isinstance(data, dict):
             raise ValueError("최상위가 객체가 아님")
@@ -348,12 +388,18 @@ def load_config():
         config["provider"] = provider.strip().lower()
     elif provider:
         # Unknown provider name: keep it only if the user gave a working endpoint.
-        if _clean_str(raw.get("endpoint")):
+        # (A non-string provider value lands here too and must not crash on .strip().)
+        if isinstance(provider, str) and _clean_str(raw.get("endpoint")):
             config["provider"] = provider.strip().lower()
         else:
             warn(f"알 수 없는 제공자 '{one_line(provider, 40)}' — groq로 대체합니다.")
 
     config["model"] = _clean_str(raw.get("model"))
+    if config["model"] and any(ch.isspace() for ch in config["model"]):
+        # No provider accepts a model name with a space in it; keeping it
+        # would only surface later as a confusing API error.
+        warn(f"모델 이름에 공백이 있어 무시합니다: '{one_line(config['model'], 40)}'")
+        config["model"] = ""
     if not config["model"]:
         # No model saved: use the selected provider's default. The built-in
         # default belongs to groq and would be sent to the wrong provider.
@@ -374,7 +420,8 @@ def load_config():
     if isinstance(saved_keys, dict):
         for k, v in saved_keys.items():
             if isinstance(k, str) and isinstance(v, str) and v.strip():
-                keys[k] = v.strip()
+                # Provider names are matched case-insensitively everywhere else.
+                keys[k.strip().lower()] = v.strip()
     legacy_key = _clean_str(raw.get("api_key"))
     if legacy_key:
         keys.setdefault(config["provider"], legacy_key)
@@ -392,9 +439,12 @@ def load_config():
     # Env vars win only where nothing is stored.
     if not config["api_key"]:
         provider_env = PROVIDERS.get(config["provider"], {}).get("env_key", "")
-        env_key = _clean_str(os.environ.get("ASK_API_KEY")) or (
-            _clean_str(os.environ.get(provider_env)) if provider_env else ""
-        )
+        env_key = _clean_str(os.environ.get(provider_env)) if provider_env else ""
+        if not env_key and config["provider"] == DEFAULT_CONFIG["provider"]:
+            # ASK_API_KEY is the generic name from the first-run guide; it
+            # belongs to the default provider (groq) only. Falling back to
+            # it for every provider sent one provider's key to another's API.
+            env_key = _clean_str(os.environ.get("ASK_API_KEY"))
         if env_key:
             config["api_key"] = env_key
 
@@ -403,7 +453,7 @@ def load_config():
     temperature = raw.get("temperature")
     if _finite_num(temperature) and 0 <= temperature <= 2:
         config["temperature"] = temperature
-    if _finite_num(raw.get("daily_limit")):
+    if _finite_num(raw.get("daily_limit")) and raw["daily_limit"] >= 0:
         config["daily_limit"] = int(raw["daily_limit"])
     if _finite_num(raw.get("timeout")) and raw["timeout"] > 0:
         config["timeout"] = int(raw["timeout"])
@@ -439,6 +489,14 @@ def save_config(config, quiet=False):
     for slot in ("custom_endpoint", "custom_model"):
         if config.get(slot):
             data[slot] = config[slot]
+    # Keys this build does not manage (hand-added notes, settings written by
+    # a newer version) must survive a save; only the managed keys above are
+    # rewritten.
+    managed = set(data) | {"temperature", "daily_limit", "timeout", "extra",
+                           "custom_endpoint", "custom_model"}
+    for key, value in read_json_quiet(CONFIG_PATH).items():
+        if key not in managed:
+            data[key] = value
     ok = atomic_write_json(CONFIG_PATH, data, private=True)
     if ok and not quiet:
         print(paint("✓ 설정이 저장되었습니다: " + CONFIG_PATH, GREEN))
@@ -469,7 +527,7 @@ def read_json_quiet(path):
     would silently make entries disappear just by looking at them.
     """
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8-sig") as f:
             data = json.load(f)
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError, UnicodeDecodeError):
@@ -497,7 +555,15 @@ def record_usage(provider, model, ok, usage=None, prompt_chars=0, answer_chars=0
     try:
         data = load_usage()
         day = data.setdefault(date_key(), {})
-        for scope in (day.setdefault("total", empty_bucket()), day.setdefault("by_provider", {}).setdefault(provider, empty_bucket())):
+        # A hand-edited or half-written usage.json can hold non-dict buckets;
+        # heal them instead of skipping every record with a warning.
+        if not isinstance(day.get("total"), dict):
+            day["total"] = empty_bucket()
+        if not isinstance(day.get("by_provider"), dict):
+            day["by_provider"] = {}
+        if not isinstance(day["by_provider"].get(provider), dict):
+            day["by_provider"][provider] = empty_bucket()
+        for scope in (day["total"], day["by_provider"][provider]):
             scope["requests"] = _num(scope.get("requests")) + 1
             scope["ok"] = _num(scope.get("ok")) + (1 if ok else 0)
             scope["errors"] = _num(scope.get("errors")) + (0 if ok else 1)
@@ -517,6 +583,8 @@ def record_usage(provider, model, ok, usage=None, prompt_chars=0, answer_chars=0
             scope["estimated"] = bool(scope.get("estimated")) or estimated
         if model:
             models = day.setdefault("by_model", {})
+            if not isinstance(models, dict):
+                models = day["by_model"] = {}
             models[model] = _num(models.get(model)) + 1
 
         # prune very old days so the file cannot grow forever
@@ -702,7 +770,8 @@ def redact_url(url):
         port = parts.port
     except ValueError:
         port = None
-    netloc = f"{host}:{port}" if port else host
+    shown_host = f"[{host}]" if ":" in host else host  # IPv6 literals keep their brackets
+    netloc = f"{shown_host}:{port}" if port else shown_host
     return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, "", ""))
 
 
@@ -753,10 +822,16 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
 HTTP_OPENER = urllib.request.build_opener(_SafeRedirectHandler)
 
 
-SECRET_ENV_NAMES = {"ASK_API_KEY", "ASK_API_TOKEN"}
+SECRET_ENV_NAMES = {
+    "ASK_API_KEY", "ASK_API_TOKEN",
+    # The same secrets under their bare names (no prefix to hang a suffix on).
+    "API_KEY", "APIKEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD",
+    "PRIVATE_KEY", "ACCESS_TOKEN", "AUTH_TOKEN", "CREDENTIALS",
+}
 SECRET_ENV_SUFFIXES = (
     "_API_KEY", "_APIKEY", "_ACCESS_TOKEN", "_AUTH_TOKEN",
     "_TOKEN", "_SECRET", "_PASSWORD", "_PRIVATE_KEY", "_CREDENTIALS",
+    "_KEY",
 )
 
 
@@ -769,10 +844,11 @@ def sanitized_command_env():
     env = {}
     for name, value in os.environ.items():
         upper = name.upper()
-        # _SECRET/_PASSWORD are matched anywhere: AWS_SECRET_ACCESS_KEY keeps
-        # its secret in the middle of the name, not at the end.
+        # _SECRET/_PASSWORD/_ACCESS_KEY are matched anywhere:
+        # AWS_SECRET_ACCESS_KEY and AWS_ACCESS_KEY_ID keep the sensitive
+        # part in the middle of the name, not at the end.
         if upper in SECRET_ENV_NAMES or upper.endswith(SECRET_ENV_SUFFIXES) \
-                or "_SECRET" in upper or "_PASSWORD" in upper:
+                or "_SECRET" in upper or "_PASSWORD" in upper or "_ACCESS_KEY" in upper:
             continue
         env[name] = value
     return env
@@ -795,7 +871,7 @@ def _network_chat(messages, config):
             "API 키가 없습니다 — `ask --config` 로 넣거나 export ASK_API_KEY='...' 하세요. "
             "로컬 모델을 쓰려면 /model ollama"
         )
-    if not endpoint.startswith(("http://", "https://")):
+    if not endpoint.lower().startswith(("http://", "https://")):
         raise AskError(f"엔드포인트 형식이 올바르지 않습니다: {one_line(endpoint, 80)}")
     check_endpoint_security(endpoint)
 
@@ -871,7 +947,10 @@ def _network_chat(messages, config):
     if isinstance(choices, list) and choices and isinstance(choices[0], dict):
         message = choices[0].get("message")
         if isinstance(message, dict):
-            content = message.get("content") or message.get("reasoning_content") or ""
+            # reasoning_content is the model's scratchpad, not its answer:
+            # showing it as the reply leaks half-formed thoughts to the user.
+            # An answer that is only reasoning counts as an empty response.
+            content = message.get("content") or ""
         if not content and isinstance(choices[0].get("text"), str):
             content = choices[0]["text"]
     if isinstance(content, list):
@@ -1013,6 +1092,31 @@ def confirm_run():
     return answer.strip().lower() in ("y", "yes")
 
 
+DANGEROUS_COMMAND_PATTERNS = (
+    (re.compile(r":\s*\(\s*\)\s*\{[^}]*:\s*\|"), "포크 폭탄"),
+    (re.compile(r"\bmkfs(\.|\s|$)"), "파일시스템 포맷 (mkfs)"),
+    (re.compile(r"\bdd\b[^|;&]*\bof=/dev/"), "디스크 장치에 직접 쓰기 (dd of=/dev/)"),
+    (re.compile(r">>?\s*/dev/(sd|hd|nvme|mmcblk|vd)"), "디스크 장치에 직접 쓰기"),
+    (re.compile(r"\brm\b[^|;&]*(-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r)[^|;&]*\s(/|/\*|~|\$HOME)(\s|$)"),
+     "루트·홈 전체 삭제 (rm -rf)"),
+    (re.compile(r"\bchmod\b[^|;&]*-R[^|;&]*\s+777\s+/(\s|$)"), "루트 권한 전체 개방 (chmod -R 777 /)"),
+)
+
+
+def dangerous_command_reason(cmd):
+    """Why this command must always stop for a human, or None.
+
+    The system prompt asks the model not to propose such commands, but a
+    prompt is not a guardrail: -y skips the normal confirmation, so these
+    patterns are checked in code and confirmed even then. Plain `rm -rf`
+    of a specific folder is a legitimate cleanup and is not matched.
+    """
+    for pattern, label in DANGEROUS_COMMAND_PATTERNS:
+        if pattern.search(cmd):
+            return label
+    return None
+
+
 def single_shot(query, config, args):
     env_info = detect_env()
     messages = [
@@ -1039,23 +1143,31 @@ def single_shot(query, config, args):
     if not cmd:
         raise AskError("적절한 명령어를 찾지 못했습니다. 질문을 조금 더 구체적으로 적어 보세요.")
 
+    disp_cmd = _display_safe(cmd)
     width = 51
     print(paint("╭" + "─" * width + "╮", CYAN))
     print(paint("│", CYAN) + f" {paint('질문:', BOLD)} {one_line(query, width - 8)}")
     print(paint("╰" + "─" * width + "╯", CYAN))
-    print(f"  {paint('▶ 명령어:', BOLD)} {paint(cmd, GREEN, BOLD)}")
+    print(f"  {paint('▶ 명령어:', BOLD)} {paint(disp_cmd, GREEN, BOLD)}")
+    if disp_cmd != cmd:
+        print(f"  {paint('⚠ 명령에 제어문자가 있어 화면에는 공백으로 바꿔 표시했습니다. 실행 전 원본을 꼭 확인하세요.', YELLOW)}")
     if "\n" in cmd:
         # The UI presents this as one command; a multi-line one runs several.
         print(f"  {paint('⚠ 줄바꿈이 포함되어 있어 여러 명령이 한 번에 실행됩니다. 내용을 꼭 확인하세요.', YELLOW)}")
     if exp:
-        print(f"  {paint('ℹ️  설명:', DIM)} {exp}")
+        print(f"  {paint('ℹ️  설명:', DIM)} {_display_safe(exp)}")
 
     if args.explain:
         rows = [b for b in breakdown if isinstance(b, dict) and (b.get("flag") or b.get("desc"))]
         if rows:
             print(f"\n  {paint('[옵션 상세 해설]', BOLD, MAGENTA)}")
             for item in rows:
-                print(f"    • {paint(str(item.get('flag', '')), CYAN, BOLD)}: {item.get('desc', '')}")
+                desc = item.get("desc", "")
+                if isinstance(desc, list):
+                    desc = ", ".join(str(part) for part in desc)
+                elif not isinstance(desc, str):
+                    desc = str(desc)
+                print(f"    • {paint(str(item.get('flag', '')), CYAN, BOLD)}: {desc}")
             print()
 
     if args.copy:
@@ -1067,16 +1179,29 @@ def single_shot(query, config, args):
     if args.dry_run:
         return 0
 
-    should_run = True if args.yes else confirm_run()
+    danger = dangerous_command_reason(cmd)
+    if danger:
+        # -y skips the normal confirmation, never this one.
+        print(f"  {paint('⚠ 위험할 수 있는 명령입니다: ' + danger, RED, BOLD)}")
+        should_run = confirm_run()
+    else:
+        should_run = True if args.yes else confirm_run()
     if not should_run:
         print(paint("실행을 건너뛰었습니다.", YELLOW))
         return 0
 
-    print(f"\n{paint('실행 중:', BOLD)} {paint(cmd, DIM)}\n")
+    print(f"\n{paint('실행 중:', BOLD)} {paint(disp_cmd, DIM)}\n")
     sys.stdout.flush()
     try:
-        # The model wrote this command; run it without any API key in its environment.
-        returncode = subprocess.run(cmd, shell=True, env=sanitized_command_env()).returncode
+        # The model wrote this command; run it without any API key in its
+        # environment, and in the user's own shell — the command was tailored
+        # for that shell, and /bin/sh would reject zsh/fish syntax (and does
+        # not even exist on Termux).
+        run_kwargs = {"shell": True, "env": sanitized_command_env()}
+        shell_path = os.environ.get("SHELL", "")
+        if shell_path and os.path.isfile(shell_path) and os.access(shell_path, os.X_OK):
+            run_kwargs["executable"] = shell_path
+        returncode = subprocess.run(cmd, **run_kwargs).returncode
         # A signal kill comes back negative; shells report it as 128 + signal.
         return 128 + (-returncode) if returncode < 0 else returncode
     except KeyboardInterrupt:
@@ -1090,7 +1215,9 @@ def single_shot(query, config, args):
 def new_session(config):
     now = datetime.now()
     session = {
-        "id": now.strftime("%Y%m%d-%H%M%S") + f"-{int(now.microsecond / 1000):03d}",
+        # Millisecond resolution alone collides when /new is hit twice in
+        # the same millisecond; the random suffix keeps ids unique.
+        "id": now.strftime("%Y%m%d-%H%M%S") + f"-{int(now.microsecond / 1000):03d}-{secrets.token_hex(4)}",
         "created": now.isoformat(timespec="seconds"),
         "updated": now.isoformat(timespec="seconds"),
         "provider": config.get("provider", ""),
@@ -1113,7 +1240,7 @@ def save_session(session):
 
 def prune_sessions():
     try:
-        files = [os.path.join(SESSION_DIR, f) for f in os.listdir(SESSION_DIR) if f.endswith(".json")]
+        files = [os.path.join(SESSION_DIR, f) for f in os.listdir(SESSION_DIR) if SESSION_FILE_RE.match(f)]
     except OSError:
         return
     if len(files) <= MAX_SESSIONS:
@@ -1128,7 +1255,7 @@ def prune_sessions():
 
 def list_sessions(limit=10):
     try:
-        names = [f for f in os.listdir(SESSION_DIR) if f.endswith(".json")]
+        names = [f for f in os.listdir(SESSION_DIR) if SESSION_FILE_RE.match(f)]
     except OSError:
         return []
     items = []
@@ -1149,7 +1276,7 @@ def list_sessions(limit=10):
         first_user = next((m.get("content", "") for m in messages if isinstance(m, dict) and m.get("role") == "user"), "")
         sessions.append({
             "id": data.get("id") or os.path.basename(path)[:-5],
-            "updated": data.get("updated", ""),
+            "updated": data.get("updated") if isinstance(data.get("updated"), str) else "",
             "provider": data.get("provider", ""),
             "model": data.get("model", ""),
             "count": len(messages),
@@ -1205,7 +1332,7 @@ def switch_model(config, arg):
             if name == "custom":
                 continue
             mark = "←" if name == config.get("provider") else " "
-            key_note = "" if name in ("ollama", "neo-1", "neo-1-plus") else (" 키 있음" if config.get("keys", {}).get(name) or _clean_str(os.environ.get("ASK_API_KEY")) or _clean_str(os.environ.get(info["env_key"])) else " 키 필요")
+            key_note = "" if name in ("ollama", "neo-1", "neo-1-plus") else (" 키 있음" if config.get("keys", {}).get(name) or _clean_str(os.environ.get(info["env_key"])) or (name == DEFAULT_CONFIG["provider"] and _clean_str(os.environ.get("ASK_API_KEY"))) else " 키 필요")
             print(f"    {mark} {paint(name, CYAN)}: {info['default_model']}" + (paint(key_note, DIM) if key_note else ""))
         print()
         return config
@@ -1215,7 +1342,8 @@ def switch_model(config, arg):
         info = PROVIDERS[name]
         if name not in ("ollama", "custom", "neo-1", "neo-1-plus"):
             # Same rule as load_config: a whitespace-only env value is no key.
-            has_key = bool(config.get("keys", {}).get(name) or _clean_str(os.environ.get(info["env_key"])) or _clean_str(os.environ.get("ASK_API_KEY")))
+            # ASK_API_KEY counts only for the default provider, as in load_config.
+            has_key = bool(config.get("keys", {}).get(name) or _clean_str(os.environ.get(info["env_key"])) or (name == DEFAULT_CONFIG["provider"] and _clean_str(os.environ.get("ASK_API_KEY"))))
             if not has_key:
                 raise AskError(f"{name} 키가 없습니다 — `ask --config` 로 넣은 뒤 다시 전환하세요.")
         if config.get("provider") == "custom" and name != "custom":
@@ -1226,16 +1354,21 @@ def switch_model(config, arg):
         config["provider"] = name
         if name == "custom":
             config["model"] = config.get("custom_model") or info["default_model"]
-            config["endpoint"] = config.get("custom_endpoint") or config.get("endpoint", "")
+            # Only a saved custom endpoint is restored. Borrowing the current
+            # provider's endpoint would silently save it as the custom one.
+            config["endpoint"] = config.get("custom_endpoint") or ""
         else:
             config["model"] = info["default_model"]
             config["endpoint"] = info["endpoint"]
-        config["api_key"] = config.get("keys", {}).get(name, "") or _clean_str(os.environ.get("ASK_API_KEY")) or _clean_str(os.environ.get(info["env_key"]))
+        config["api_key"] = config.get("keys", {}).get(name, "") or _clean_str(os.environ.get(info["env_key"])) or (_clean_str(os.environ.get("ASK_API_KEY")) if name == DEFAULT_CONFIG["provider"] else "")
         print(f"  {paint('✓ 제공자 전환:', GREEN)} {name} / {config['model']}")
     else:
+        if any(ch.isspace() for ch in arg):
+            raise AskError("모델 이름에 공백이 들어갈 수 없습니다.")
         config["model"] = arg
         print(f"  {paint('✓ 모델 전환:', GREEN)} {config.get('provider')} / {arg}")
-    save_config(config, quiet=True)
+    if not save_config(config, quiet=True):
+        warn("설정을 저장하지 못했습니다 — 전환이 다음 실행 때 풀릴 수 있습니다.")
     return config
 
 
@@ -1284,7 +1417,7 @@ def read_chat_line():
     line = sys.stdin.readline()
     if line == "":
         raise EOFError
-    line = line.rstrip("\n")
+    line = line.rstrip("\r\n")
     print(f"{paint('ask›', DIM)} {line}")
     return line
 
@@ -1416,7 +1549,7 @@ def run_config_wizard():
 
     if provider == "custom":
         endpoint = prompt_input(paint("엔드포인트 URL (예: http://192.168.0.10:11434/v1/chat/completions): ", BOLD))
-        if not endpoint.startswith(("http://", "https://")):
+        if not endpoint.lower().startswith(("http://", "https://")):
             raise AskError("http:// 또는 https:// 로 시작하는 URL이 필요합니다.")
         check_endpoint_security(endpoint)
         api_key = prompt_secret(paint("API 키 (없으면 그냥 Enter): ", BOLD))
@@ -1425,9 +1558,14 @@ def run_config_wizard():
     else:
         api_key = prompt_secret(paint(f"{info['label']} API 키 (나중에 넣어도 됩니다): ", BOLD))
         if not api_key:
-            print(paint(f"  · 키를 비워 두면 환경변수 {info['env_key']} 또는 ASK_API_KEY 를 씁니다.", DIM))
+            if provider == DEFAULT_CONFIG["provider"]:
+                print(paint(f"  · 키를 비워 두면 환경변수 {info['env_key']} 또는 ASK_API_KEY 를 씁니다.", DIM))
+            else:
+                print(paint(f"  · 키를 비워 두면 환경변수 {info['env_key']} 를 씁니다. (ASK_API_KEY 는 기본 제공자 전용입니다)", DIM))
 
     model = prompt_input(paint(f"모델 이름 (기본: {info['default_model']}): ", BOLD), info["default_model"])
+    if any(ch.isspace() for ch in model):
+        raise AskError("모델 이름에 공백이 들어갈 수 없습니다.")
     if provider == "ollama":
         print(paint(f"  · 미리 `ollama pull {model}` 로 모델을 받아 두세요.", DIM))
     elif provider in ("neo-1", "neo-1-plus"):
@@ -1451,7 +1589,8 @@ def run_config_wizard():
     if provider == "custom":
         new_config["custom_endpoint"] = endpoint
         new_config["custom_model"] = model
-    save_config(new_config)
+    if not save_config(new_config):
+        raise AskError("설정을 저장하지 못했습니다 — 폴더 권한을 확인하세요.")
     return 0
 
 
@@ -1491,7 +1630,8 @@ def main(argv=None):
 
     # `ask chat` (one bare word) opens chat; `ask "chat something"` stays a query.
     chat_requested = bool(args.chat)
-    if not chat_requested and len(words) == 1 and words[0].strip().lower() == "chat":
+    if len(words) == 1 and words[0].strip().lower() == "chat":
+        # Also with -c: a lone "chat" is the mode word, never a first message.
         chat_requested = True
         words = []
 

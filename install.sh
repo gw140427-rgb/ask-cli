@@ -50,7 +50,8 @@ mkdir -p "$TARGET_DIR" 2>/dev/null || die "$TARGET_DIR 폴더를 만들 수 없�
 
 # 3. Fetch ask.py (temp file first, so a broken download never leaves half a script)
 TMP_FILE="$TARGET_DIR/.ask.tmp.$$"
-cleanup() { rm -f "$TMP_FILE"; }
+SUM_TMP="$TARGET_DIR/.ask.sum.$$"
+cleanup() { rm -f "$TMP_FILE" "$SUM_TMP"; }
 trap cleanup EXIT INT TERM
 
 if [ -n "${ASK_INSTALL_SRC:-}" ]; then
@@ -74,9 +75,50 @@ else
 fi
 
 [ -s "$TMP_FILE" ] || die "받은 파일이 비어 있습니다. 잠시 후 다시 시도하세요."
+
+# 3b. Checksum — the repo ships ask.py.sha256 next to ask.py; a file that does
+# not match it is refused, so a tampered or truncated download never installs.
+CHECKSUM_FILE="$SUM_TMP"
+if [ -n "${ASK_INSTALL_SRC:-}" ]; then
+    if [ -f "$ASK_INSTALL_SRC.sha256" ]; then
+        CHECKSUM_FILE="$ASK_INSTALL_SRC.sha256"
+    elif [ -f "$(dirname "$ASK_INSTALL_SRC")/ask.py.sha256" ]; then
+        CHECKSUM_FILE="$(dirname "$ASK_INSTALL_SRC")/ask.py.sha256"
+    else
+        CHECKSUM_FILE=""
+        info "==> 로컬 파일 옆에 체크섬이 없어 검증을 건너뜁니다."
+    fi
+else
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --connect-timeout 15 "$RAW/ask.py.sha256" -o "$SUM_TMP" || die "체크섬 파일(ask.py.sha256)을 받지 못해 설치를 중단합니다."
+    elif command -v wget >/dev/null 2>&1; then
+        wget -qO "$SUM_TMP" "$RAW/ask.py.sha256" || die "체크섬 파일(ask.py.sha256)을 받지 못해 설치를 중단합니다."
+    else
+        die "체크섬을 확인할 도구가 없습니다. curl 또는 wget을 설치하세요."
+    fi
+fi
+
+if [ -n "$CHECKSUM_FILE" ]; then
+    expected="$(awk 'NR==1 {print $1}' "$CHECKSUM_FILE")"
+    actual=""
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual="$(sha256sum "$TMP_FILE" | awk '{print $1}')"
+    elif command -v shasum >/dev/null 2>&1; then
+        actual="$(shasum -a 256 "$TMP_FILE" | awk '{print $1}')"
+    fi
+    if [ -z "$actual" ]; then
+        warn "==> sha256 도구가 없어 체크섬 검증을 건너뜁니다."
+    elif [ "$actual" != "$expected" ]; then
+        die "체크섬이 일치하지 않습니다. 받은 파일이 변조됐을 수 있어 설치를 중단합니다."
+    else
+        ok "✓ 체크섬 확인 완료"
+    fi
+fi
+
 head -n 1 "$TMP_FILE" | grep -q '^#!' || die "받은 파일이 ask.py 가 아닌 것 같습니다. 설치를 중단합니다."
 grep -q 'ask-cli' "$TMP_FILE" || die "받은 파일에서 ask-cli 서명을 찾지 못했습니다. 설치를 중단합니다."
 
+[ -d "$TARGET_BIN" ] && die "$TARGET_BIN 경로가 폴더라 설치할 수 없습니다. ASK_INSTALL_DIR 로 다른 경로를 지정하세요."
 mv -f "$TMP_FILE" "$TARGET_BIN" || die "$TARGET_BIN 에 설치하지 못했습니다."
 chmod +x "$TARGET_BIN"
 trap - EXIT INT TERM
