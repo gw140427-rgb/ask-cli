@@ -4,7 +4,7 @@
 > 터미널에서 한국어로 묻고, 바로 실행하는 가장 가벼운 AI 도구.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version: 1.3.6](https://img.shields.io/badge/version-1.3.6-blue.svg)](#)
+[![Version: 1.3.7](https://img.shields.io/badge/version-1.3.7-blue.svg)](#)
 [![Python 3.7+](https://img.shields.io/badge/python-3.7+-brightgreen.svg)](https://www.python.org/)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-success.svg)](#)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Termux%20%7C%20macOS%20%7C%20WSL-orange.svg)](#)
@@ -82,15 +82,20 @@ ask --config
 ```
 
 ```
-1) Groq     — 초고속·무료 티어 (openai/gpt-oss-120b)  추천
-2) Gemini   — 구글 무료 티어 (gemini-4-hydrogen)
-3) OpenAI   — 유료 (gpt-6.1-sol)
-4) DeepSeek — 유료·저렴 (deepseek-flash)
-5) Ollama   — 로컬 모델, API 키 불필요 (qwen3.5:9b)  로컬 우선
-6) 사용자 지정 — OpenAI 호환 엔드포인트 직접 입력
+1) Groq       — 초고속·무료 티어 (openai/gpt-oss-120b)  추천
+2) Gemini     — 구글 무료 티어 (gemini-4-hydrogen)
+3) OpenAI     — 유료 (gpt-6.2-sol)
+4) Claude     — 유료 (claude-fable-5-2)
+5) DeepSeek   — 유료·저렴 (deepseek-flash)
+6) Ollama     — 로컬 모델, API 키 불필요 (qwen3.5:9b)  로컬 우선
+7) Neo-1      — 내 모델 (로컬 Ollama)
+8) Neo-1 Plus — 내 모델 2회차 (로컬 Ollama)
+9) 사용자 지정 — OpenAI 호환 엔드포인트 직접 입력
+10) NeoOS     — 내 서버 /api/chat (무료, 토큰 선택)
+11) OpenRouter — 무료 모델 하루 50회
 ```
 
-> **꿀팁:** [Groq](https://console.groq.com/keys) 무료 키나 Gemini 무료 키로 시작하고, 기기에서 돌릴 수 있으면 5번 Ollama를 고르세요. 한도·요금이 아예 없습니다.
+> **꿀팁:** [Groq](https://console.groq.com/keys) 무료 키나 Gemini 무료 키로 시작하고, 기기에서 돌릴 수 있으면 6번 Ollama를 고르세요. 한도·요금이 아예 없습니다.
 
 ### 설정 파일
 
@@ -111,7 +116,7 @@ ask --config
 | 키 | 뜻 |
 | --- | --- |
 | `keys` | 제공자별 API 키. `/model` 로 제공자를 바꿔도 키가 유지됩니다 |
-| `timeout` | 요청 제한 시간(초). 기본 30초, 로컬 Ollama는 180초 |
+| `timeout` | 요청 제한 시간(초). `config.json`에 넣으면 최우선. 기본 30초, Claude 90초, NeoOS 60초, 로컬 Ollama 180초 |
 | `daily_limit` | `--limits` 게이지의 **참고** 하루 한도 (실제 제공자 정책과 다를 수 있음) |
 | `temperature` | 직접 넣을 때만 전송합니다 (추론 모델은 이 값을 거부하는 경우가 있음) |
 | `extra` | 엔드포인트별 추가 파라미터를 직접 넣을 때 |
@@ -120,7 +125,8 @@ ask --config
 
 ```bash
 export ASK_API_KEY="gsk_..."        # 기본 제공자(Groq) 전용 이름입니다. 다른 제공자의 키가 엉뚱한 API로 새지 않게, 다른 제공자는 아래 제공자별 이름을 쓰세요
-# export GROQ_API_KEY=... / GEMINI_API_KEY=... / OPENAI_API_KEY=... / DEEPSEEK_API_KEY=...
+# export GROQ_API_KEY=... / GEMINI_API_KEY=... / OPENAI_API_KEY=... / ANTHROPIC_API_KEY=... / DEEPSEEK_API_KEY=... / OPENROUTER_API_KEY=...
+export NEOOS_TOKEN="..."            # 선택: NeoOS 로그인 토큰 (없으면 익명 10분에 30회)
 export ASK_HOME="$HOME/.config/ask" # 설정 폴더를 옮길 때 (기본값 그대로면 불필요)
 ```
 
@@ -129,30 +135,39 @@ export ASK_HOME="$HOME/.config/ask" # 설정 폴더를 옮길 때 (기본값 그
 ## 🔒 보안
 
 - **https 전용**: `http://` 엔드포인트는 `localhost`·`127.0.0.1`·`::1`·사설 LAN 대역에만 허용합니다. 원격 호스트로 평문 전송하면 중간 경로에 키가 그대로 노출되기 때문에 요청 전에 거부합니다.
-- **리다이렉트에서 키 보호**: 리다이렉트가 다른 호스트·포트로 가거나 `https` → `http`로 내려가면 `Authorization` 헤더를 떼고 따라갑니다.
+- **리다이렉트에서 키 보호**: 리다이렉트가 다른 호스트·포트로 가거나 `https` → `http`로 내려가면 `Authorization` 헤더를 떼고 따라갑니다. 같은 출처면 `POST` 본문까지 그대로 다시 보내므로 `http→https`·버전 경로·후행 슬래시 리다이렉트에서도 요청이 깨지지 않습니다.
+- **위험한 명령은 `-y`여도 확인**: 따옴표, `sudo`/`env` 같은 래퍼, `-r -f` 분리 플래그, 후행 슬래시, `cd / && rm -rf *`, 최상위 시스템 경로(`/usr`·`/etc`·`/var`…)를 단어 단위로 정규화해 판정합니다. 줄바꿈으로 여러 명령을 담은 경우도 `-y`로 무확인 실행되지 않습니다.
+- **답변의 제어문자 제거**: 채팅 답변은 출력 전에 ANSI/OSC 시퀀스를 걷어냅니다(화면 덮어쓰기·OSC 52 클립보드 쓰기 방지).
 - **키는 화면에 남지 않음**: `ask --config`의 API 키 입력은 `getpass`로 에코 없이 받습니다(파이프 입력이면 일반 입력으로 대체). `config.json`은 0600, `sessions/`는 0700.
 - **명령 실행 시 키 격리**: 모델이 만든 명령을 실행할 때 `*_API_KEY`·`ASK_API_KEY` 같은 키 환경변수를 빼고 넘깁니다. 명령이 `env`를 찍어도 키가 나오지 않습니다.
 
 ---
 
-## 🧠 2026 기본 모델 (2026-11-14 확인)
+## 🧠 2026 기본 모델 (2026-12-04 확인)
 
 | 제공자 | 기본 모델 | 무료 | 메모 |
 | --- | --- | --- | --- |
-| `ollama` | `qwen3.5:9b` | 로컬·무제한 | 키 불필요. `qwen3.5:2b`/`4b`는 더 가볍습니다 |
+| `ollama` | `qwen3.5:9b` | 로컬·무제한 | 키 불필요. `qwen3.5:2b`/`0.8b`는 폰에서 더 가볍습니다 |
 | `neo-1` | `neo-1` | 로컬·무제한 | 직접 학습한 내 모델 (EXAONE 4.0 1.2B LoRA). 로컬 Ollama에 `neo-1`로 등록해 두면 됨 |
-| `gemini` | `gemini-4-hydrogen` | 무료 티어 | 2026-11-12 공개. 대안 `gemini-4-carbon`, `gemini-4-argon` |
-| `groq` | `openai/gpt-oss-120b` | 무료 티어 | 대안 `openai/gpt-oss-20b`(더 빠름), `qwen/qwen3.8-27b` |
-| `openai` | `gpt-6.1-sol` | 유료 | 대안 `gpt-6-astra`(최상위), `gpt-6-luna`(저렴) |
+| `neo-1-plus` | `neo-1-plus` | 로컬·무제한 | 2회차 파인튜닝 (kullm-v2 12,000 + abstain). `ollama create neo-1-plus` |
+| `gemini` | `gemini-4-hydrogen` | 무료 티어 | 2026-11-12 공개. 대안 `gemini-4-carbon`, `gemini-4-neon`. 무료 한도 숫자는 미공개 — AI Studio 프로젝트 화면에서 확인 |
+| `groq` | `openai/gpt-oss-120b` | 무료 티어 (1,000 RPD) | 대안 `openai/gpt-oss-20b`(더 빠름), `qwen/qwen3.8-27b` |
+| `openai` | `gpt-6.2-sol` | 유료 | 2026-11-17 공개. 대안 `gpt-6.2-astra`(최상위), `gpt-6.1-terra`(빠름), `gpt-6-luna`(저렴) |
 | `deepseek` | `deepseek-flash` | 유료 | thinking은 기본 OFF로 요청합니다(구 `deepseek-chat`과 같은 지연) |
-| `claude` | `claude-fable-5-2` | 유료 | 2026-11-09 공개. Anthropic의 OpenAI 호환 엔드포인트 사용 |
+| `claude` | `claude-fable-5-2` | 유료 | 2026-11-09 공개. Anthropic의 OpenAI 호환 엔드포인트. 타임아웃 기본 90초 |
+| `neoos` | 서버가 고름 | 무료 (주간 40회) | 내 서버 `POST /api/chat`. 토큰 없이 익명(10분 30회), `NEOOS_TOKEN`을 넣으면 주간 40회 |
+| `openrouter` | `google/gemma-4-31b-it:free` | 무료 모델 하루 50회 | `OPENROUTER_API_KEY` 필요 |
 
 **폐기된 모델은 자동으로 바뀝니다.** v1.1.1 이하 설정에 남아 있던 값은 첫 실행 때 새 기본값으로 갱신되고 한 줄로 알려줍니다.
 
 | 폐기된 모델 | 상태 | 대체 |
 | --- | --- | --- |
-| `gpt-5`, `gpt-5-mini` | 2026-12-11 종료 예정 | `gpt-6.1-sol` / `gpt-6-luna` |
-| `gpt-4o-mini` | 지원 종료 | `gpt-6.1-sol` |
+| `gpt-5` | 2026-12-11 종료 예정 | `gpt-6.2-sol` |
+| `gpt-5-mini` | 2026-12-11 종료 예정 | `gpt-6.1-terra` |
+| `gpt-4o`, `gpt-4o-mini`, `gpt-4.1`, `gpt-4.1-mini` | 2027-01-14 종료 예정 | `gpt-6-luna` |
+| `gemini-2.5-pro` | 2026-12-01부터 3.8-flash로 라우팅 | `gemini-3.8-flash` |
+| `gemini-2.5-flash` | 2026-12-01부터 3.5-flash-lite로 라우팅 | `gemini-3.5-flash-lite` |
+| `gemini-4-argon` | 2026-12-15 폐기 | `gemini-4-carbon` |
 | `llama-3.3-70b-versatile` | 2026-08-16 종료 | `openai/gpt-oss-120b` |
 | `deepseek-chat` / `deepseek-reasoner` | 2026-07-24 종료 (400 Model Not Exist) | `deepseek-flash` |
 | `llama3.2` (Ollama) | 구세대 | `qwen3.5:9b` |
@@ -214,17 +229,51 @@ ollama pull qwen3.5:9b
 ollama serve
 
 # 2) ask 를 로컬로 전환
-ask --config      # 5번 선택
+ask --config      # 6번 선택
 # 또는 채팅에서: /model ollama
 ```
 
 - 엔드포인트 기본: `http://localhost:11434/v1/chat/completions`
-- 다른 기기·다른 포트에서 돌리면 `ask --config` → 6번(사용자 지정)에서 URL을 넣으세요.
+- 다른 기기·다른 포트에서 돌리면 `ask --config` → 9번(사용자 지정)에서 URL을 넣으세요.
 - 로컬은 타임아웃이 180초로 넉넉합니다 (`config.json`의 `timeout`으로 조정).
+
+### 5. 내 서버(NeoOS) · OpenRouter
+
+```bash
+ask --config          # 10번 NeoOS 또는 11번 OpenRouter
+# 또는 채팅에서: /model neoos
+```
+
+- `neoos`는 `POST https://neoos-2.vercel.app/api/chat` 에 `{mode: "ask", messages: [...]}`를 보내고 `{"reply": "..."}` 응답을 읽습니다. 서버가 업스트림 모델을 고르므로 모델 이름은 비워 둘 수 있습니다.
+- 응답 대기는 60초입니다(업스트림 45초 + Vercel 60초 한도). 무료 플랜은 `mode: "ask"`만 — `code` 모드는 403입니다.
+- 주간 한도(40회)를 넘으면 `주간 한도, 12-07 00:00Z 리셋`처럼 알려줍니다. 토큰 없이도 익명(10분 30회)으로 동작합니다.
+- `openrouter`는 무료 모델 하루 50회(`google/gemma-4-31b-it:free`)입니다. 두 제공자 모두 유료 모델을 지정하면 그 제공자의 한도·요금이 적용됩니다.
 
 ---
 
 ## 🆕 변경 내역
+
+### v1.3.7 — 버그·보안 수정 (감사 High 3건 + NeoOS 연동)
+**High**
+- 리다이렉트(301/302/303/307/308)에서 `POST` 메서드와 본문이 사라지던 문제 수정 — `302`면 두 번째 요청이 `GET`(본문 없음)으로 나가고 `307`이면 `HTTP Error 307`로 재요청조차 하지 않았습니다. 같은 출처면 `Authorization`을 유지하고, 다른 호스트·포트나 `https`→`http`면 떼는 규칙은 그대로입니다
+- 위험 명령 가드 우회 수정 — 따옴표(`rm -rf "/"`), `sudo`/`env` 같은 래퍼, 분리 플래그(`rm -r -f /`), 후행 슬래시(`~/`, `$HOME/`), `cd / && rm -rf *`, 최상위 시스템 경로(`/usr`·`/etc`·`/var`·`/bin`·`/boot`·`/lib`·`/opt`·`/root` 등)를 단어 단위로 정규화해 감지합니다. `rm -rf ./build` 같은 정상 정리는 계속 통과
+- 줄바꿈으로 여러 명령을 담은 경우 `-y`로 확인 없이 실행되던 문제 수정 — 이제 항상 확인을 받습니다
+- 모델 표 최신화 — `openai` 기본값 `gpt-6.2-sol`, `gpt-5 → gpt-6.2-sol`, `gpt-5-mini → gpt-6.1-terra`, `gpt-4o`·`gpt-4o-mini`·`gpt-4.1`·`gpt-4.1-mini → gpt-6-luna`, `gemini-2.5-pro → gemini-3.8-flash`, `gemini-2.5-flash → gemini-3.5-flash-lite`, `gemini-4-argon → gemini-4-carbon`
+
+**오류·연동**
+- 오류 본문에 `message`가 있으면 `error` 코드보다 먼저 보여 주고, `upstreamStatus`를 함께 표시합니다 — NeoOS의 한국어 안내와 업스트림 429 사실이 사라지던 문제
+- 429에 `window`·`reset_at`이 있으면 `주간 한도, 12-07 00:00Z 리셋`처럼 표시합니다
+- `neoos` 제공자 추가: `{"reply": ...}` 응답 해석, `{mode, messages}` 요청 형식, 60초 타임아웃, 모델 비우기(서버가 고름), 선택 토큰(`NEOOS_TOKEN`)
+- `openrouter` 제공자 추가 (`google/gemma-4-31b-it:free`, 무료 모델 하루 50회)
+- 채팅 답변의 ANSI/터미널 제어문자를 출력 전에 제거 — 화면 덮어쓰기·OSC 52 클립보드 쓰기 방지
+- 스킴이 빠진 엔드포인트 오류 메시지에 `?key=...`가 그대로 찍히던 문제 수정
+- 실패한 턴의 사용자 메시지가 세션에 남지 않던 문제 수정 — 다음 메시지에서 문맥이 사라지지 않습니다 (취소한 요청은 제외)
+- Claude 기본 타임아웃 30초 → 90초 (`claude-fable-5-2`는 thinking이 항상 켜져 있음)
+- Gemini 무료 한도 `1,000`(근거 없는 숫자) → "숫자 미공개 — AI Studio 화면에서 확인"
+- `install.sh`가 `awk` 없이도 체크섬을 읽습니다 (bash 내장 `read` + 파라미터 확장)
+
+**테스트**
+- `tests/`에 표준 라이브러리만 쓰는 모의 HTTP 서버 기반 회귀 테스트 24개 추가
 
 ### v1.3.6 — 버그·보안 수정 (27건)
 **버그 수정**
@@ -340,18 +389,24 @@ ask --config      # 5번 선택
 
 ## 🧪 검증
 
-`v1.3.0`은 실제 네트워크 없이 모의 OpenAI 호환 서버로 검사했습니다.
+자동 회귀 테스트가 저장소에 있습니다 (표준 라이브러리만, 실제 API 호출 없음).
 
 ```bash
-python3 -m py_compile ask.py     # 구문
-bash -n install.sh               # 설치 스크립트
-python3 ask.py --version         # 1.3.6
-python3 ask.py --limits          # 게이지
+python3 -m py_compile ask.py                 # 구문
+bash -n install.sh                           # 설치 스크립트
+python3 -m unittest discover -s tests -v     # 24개 회귀 테스트
+python3 ask.py --version                     # 1.3.7
+python3 ask.py --limits                      # 게이지
 ask chat  <<< $'/limits\n/new\n/help\n/exit\n'
 ```
 
-45개 항목 통과: 채팅 슬래시 명령·세션 저장, 사용량 집계, 손상 파일 복구, 401/429/400/timeout/빈 응답 문구, 모델 자동 갱신, 페이로드 계약(`temperature` 미전송·`thinking:disabled`·`reasoning_effort`), `LANG=C` 한글 출력, `install.sh` Termux/재설치/실패 경로.
-보안 57개 항목 통과: 평문 `http://` 정책(로컬·사설 대역만 허용), 같은 출처/다른 출처/`https`→`http` 리다이렉트의 `Authorization` 처리, `shell=True` 실행 환경의 키 제거, `getpass` 입력과 파이프 fallback, `config.json` 0600·폴더 0700·세션 0600·임시파일 심볼릭 링크 비추종.
+`tests/mock_server.py`가 모의 OpenAI 호환/NeoOS 서버이고, `tests/test_ask_cli.py`가 그 서버로 실제 서브프로세스를 돌려 확인합니다. 24개 전부 통과합니다:
+
+- 리다이렉트 301/302/303/307/308에서 `POST` 본문·헤더 유지, 다른 포트로 가면 `Authorization` 제거
+- 위험 명령 24건 감지(우회 변형 포함), 정상 정리 9건 미감지
+- 게이트웨이 오류의 한국어 안내·업스트림 상태, 429의 리셋 시각
+- NeoOS `{"reply"}` 응답과 `{mode, messages}` 요청
+- 채팅 답변 ANSI 제거, 실패 턴의 세션 보존, 모델 자동 이전, `awk` 없는 설치
 
 ---
 
