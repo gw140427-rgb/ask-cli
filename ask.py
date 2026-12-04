@@ -54,6 +54,20 @@ v1.3.6: bug + security sweep — ASK_API_KEY no longer leaks to other
         session fields no longer crash, commands run in the user's own
         shell, and a failed save warns instead of crashing or pretending
         success.
+v1.3.7: bug + security sweep — redirects keep the POST method and body
+        (301/302/303/307/308) while the API key still leaves a cross-origin
+        hop, the dangerous-command guard normalizes quotes, sudo/env
+        wrappers, split -r -f flags, trailing slashes and top-level system
+        paths before judging, and a multi-line command always asks even
+        with -y, the model lineup moves to gpt-6.2-sol / gpt-6.1-terra /
+        gemini-3.8-flash with migrations for retired IDs, gateway error
+        bodies keep their human message and upstream status, NeoOS
+        (/api/chat: reply, mode, 60s, reset_at) and OpenRouter providers are
+        supported, chat answers are stripped of terminal control
+        characters, a schemeless endpoint no longer leaks ?key= into the
+        error line, a failed turn keeps its user message in the session,
+        Claude gets a 90s default timeout, Gemini's unpublished free limit
+        is shown as unknown, and install.sh reads the checksum without awk.
 """
 
 import argparse
@@ -65,6 +79,7 @@ import os
 import platform
 import re
 import secrets
+import shlex
 import shutil
 import socket
 import subprocess
@@ -76,7 +91,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime
 
-VERSION = "1.3.6"
+VERSION = "1.3.7"
 
 # ASK_HOME lets you move the whole config dir (used by tests and portable installs).
 CONFIG_DIR = os.path.expanduser(os.environ.get("ASK_HOME") or "~/.config/ask")
@@ -160,7 +175,7 @@ def setup_console():
 
 
 # --- Providers --------------------------------------------------------------
-# Model IDs verified on 2026-11-15 against each provider's live docs.
+# Model IDs verified on 2026-12-04 against each provider's live docs.
 DEFAULT_CONFIG = {
     "provider": "groq",
     "api_key": "",
@@ -182,14 +197,16 @@ PROVIDERS = {
         "endpoint": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
         "default_model": "gemini-4-hydrogen",
         "env_key": "GEMINI_API_KEY",
-        "daily_limit": 1000,
+        # Google does not publish the free tier's RPD; the AI Studio project
+        # screen is the only place to see it. None means "unknown", not "no cap".
+        "daily_limit": None,
         # Gemini 4 ignores sampling params; low thinking keeps CLI answers snappy.
         "extra": {"reasoning_effort": "low"},
     },
     "openai": {
         "label": "OpenAI",
         "endpoint": "https://api.openai.com/v1/chat/completions",
-        "default_model": "gpt-6.1-sol",
+        "default_model": "gpt-6.2-sol",
         "env_key": "OPENAI_API_KEY",
         "daily_limit": 0,             # paid: no soft daily cap
         "extra": {},
@@ -200,6 +217,9 @@ PROVIDERS = {
         "default_model": "claude-fable-5-2",
         "env_key": "ANTHROPIC_API_KEY",
         "daily_limit": 0,             # paid: no soft daily cap
+        # Thinking is always on for Fable, so a long answer easily passes the
+        # 30s default; config.json "timeout" still overrides this.
+        "timeout": 90,
         "extra": {},
     },
     "deepseek": {
@@ -236,24 +256,59 @@ PROVIDERS = {
         "daily_limit": 0,             # unlimited, round-2 fine-tune on local Ollama
         "extra": {},
     },
+    "neoos": {
+        "label": "NeoOS (/api/chat)",
+        "endpoint": "https://neoos-2.vercel.app/api/chat",
+        "default_model": "",          # the server picks its upstream model
+        "env_key": "NEOOS_TOKEN",      # optional: a Supabase JWT for higher quota
+        "daily_limit": 40,             # free plan: 40 requests a week (reference)
+        "limit_period": "주간",
+        "timeout": 60,                 # upstream 45s, Vercel maxDuration 60s
+        "model_optional": True,
+        "request_format": "neoos",     # {mode, messages} instead of {model, messages}
+        "mode": "ask",                 # "code" needs a paid plan (403)
+        "response_key": "reply",
+        "extra": {},
+    },
+    "openrouter": {
+        "label": "OpenRouter",
+        "endpoint": "https://openrouter.ai/api/v1/chat/completions",
+        "default_model": "google/gemma-4-31b-it:free",
+        "env_key": "OPENROUTER_API_KEY",
+        "daily_limit": 50,             # free models: 50 requests a day
+        "extra": {},
+    },
     "custom": {
         "label": "사용자 지정 (OpenAI 호환)",
         "endpoint": "",
-        "default_model": "gpt-6.1-sol",
+        "default_model": "gpt-6.2-sol",
         "env_key": "",
         "daily_limit": 0,
         "extra": {},
     },
 }
 
+# A key is not required: local models, a gateway the user configured, and
+# NeoOS (anonymous calls work, a token only raises the quota).
+KEYLESS_PROVIDERS = ("ollama", "custom", "neo-1", "neo-1-plus", "neoos")
+
 # Old default model IDs -> current replacement, applied to existing configs.
 OLD_MODELS = {
-    ("openai", "gpt-4o-mini"): "gpt-6.1-sol",
-    ("openai", "gpt-4o"): "gpt-6.1-sol",
-    ("openai", "gpt-5"): "gpt-6.1-sol",
-    ("openai", "gpt-5-mini"): "gpt-6-luna",
+    # OpenAI retired these on 2027-01-14; the official replacements are the
+    # cheap gpt-6-luna, not a sol-class model.
+    ("openai", "gpt-4o"): "gpt-6-luna",
+    ("openai", "gpt-4o-mini"): "gpt-6-luna",
+    ("openai", "gpt-4.1"): "gpt-6-luna",
+    ("openai", "gpt-4.1-mini"): "gpt-6-luna",
+    # gpt-5 and o3 end on 2026-12-11, so this table is the live path.
+    ("openai", "gpt-5"): "gpt-6.2-sol",
+    ("openai", "gpt-5-mini"): "gpt-6.1-terra",
     ("openai", "gpt-5-nano"): "gpt-6-luna",
-    ("openai", "gpt-6-luna"): None,  # still valid, no change
+    # Gemini: 2.5 has routed to the 3.x models since 2026-12-01, and argon
+    # is retired on 2026-12-15 (its requests move to carbon at 2x the price).
+    ("gemini", "gemini-2.5-pro"): "gemini-3.8-flash",
+    ("gemini", "gemini-2.5-flash"): "gemini-3.5-flash-lite",
+    ("gemini", "gemini-4-argon"): "gemini-4-carbon",
     ("groq", "llama-3.3-70b-versatile"): "openai/gpt-oss-120b",
     ("groq", "llama-3.1-8b-instant"): "openai/gpt-oss-20b",
     ("groq", "qwen/qwen3.6-27b"): "qwen/qwen3.8-27b",
@@ -295,6 +350,26 @@ def _display_safe(text):
     their own warning); every other C0/DEL character becomes a space.
     """
     return re.sub(r"[\x00-\x09\x0b-\x1f\x7f]", " ", str(text))
+
+
+def _strip_control(text):
+    """Text with terminal control characters removed, lines and tabs kept.
+
+    A chat answer is printed as-is, so an escape sequence in it (the model's
+    own, or text it quoted from somewhere) could clear the screen or write to
+    the clipboard through OSC 52. Escape sequences are removed whole first
+    (leaving their payload behind as plain text would look like garbage), then
+    any other C0/C1 control; newlines and tabs survive so the answer keeps its
+    layout.
+    """
+    text = str(text)
+    # CSI (colors, cursor moves, screen clears) and OSC (window title, clipboard).
+    text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
+    text = re.sub(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)", "", text)
+    return "".join(
+        ch for ch in text
+        if ch in "\n\t" or unicodedata.category(ch) != "Cc"
+    )
 
 
 def ensure_private_dir(path):
@@ -402,8 +477,13 @@ def load_config():
         config["model"] = ""
     if not config["model"]:
         # No model saved: use the selected provider's default. The built-in
-        # default belongs to groq and would be sent to the wrong provider.
-        config["model"] = PROVIDERS.get(config["provider"], {}).get("default_model") or DEFAULT_CONFIG["model"]
+        # default belongs to groq and would be sent to the wrong provider, so
+        # a provider whose model is optional (NeoOS lets the server choose)
+        # keeps an empty name instead of borrowing groq's.
+        info = PROVIDERS.get(config["provider"], {})
+        config["model"] = info.get("default_model") or (
+            "" if info.get("model_optional") else DEFAULT_CONFIG["model"]
+        )
     config["endpoint"] = _clean_str(raw.get("endpoint"), "")
     if not config["endpoint"]:
         config["endpoint"] = PROVIDERS.get(config["provider"], {}).get("endpoint", "")
@@ -627,10 +707,13 @@ def render_limits(config):
     mine = by_provider.get(provider) if isinstance(by_provider.get(provider), dict) else {}
 
     info = PROVIDERS.get(provider, {})
+    # daily_limit None means the provider does not publish a number (Gemini's
+    # free tier): "no limit" and a made-up 1,000 would both mislead.
     limit = config.get("daily_limit")
-    if not isinstance(limit, (int, float)):
-        limit = info.get("daily_limit", 0) or 0
-    limit = int(limit)
+    if not _finite_num(limit):
+        limit = info.get("daily_limit", 0)
+    limit_unknown = limit is None
+    limit = int(limit) if _finite_num(limit) else 0
 
     requests = _num(mine.get("requests"))
     ok_calls = _num(mine.get("ok"))
@@ -644,13 +727,16 @@ def render_limits(config):
     print(rule)
     print(f" {paint('⚡ ask-cli 사용량', BOLD)} · {today} ({'월화수목금토일'[datetime.now().weekday()]})")
     print(rule)
-    print(f"  제공자   {paint(provider, CYAN, BOLD)} · {model}")
+    print(f"  제공자   {paint(provider, CYAN, BOLD)} · {model or '(서버가 고름)'}")
     print(f"  오늘 요청 {paint(f'{requests:,}', BOLD)}회  (성공 {ok_calls} / 실패 {errors})")
 
     if provider in ("ollama", "neo-1", "neo-1-plus"):
         print(f"  한도     {paint('무제한 (로컬 모델)', GREEN, BOLD)} — 내 기기에서 돌아갑니다")
+    elif limit_unknown:
+        print(f"  한도     {paint('숫자 미공개 — 제공자 콘솔(AI Studio)에서 확인하세요', DIM)}")
     elif limit > 0:
-        print(f"  한도     {requests:,} / {limit:,}회  (참고용 소프트 한도)")
+        period = info.get("limit_period", "일간")
+        print(f"  한도     {requests:,} / {limit:,}회  (참고용 소프트 한도 · {period})")
         print(f"  게이지   {_gauge(requests, limit)}")
     else:
         print(f"  한도     {paint('제한 없음 (유료/사용량 과금)', DIM)}")
@@ -680,26 +766,98 @@ def provider_timeout(config):
     t = config.get("timeout")
     if isinstance(t, (int, float)) and not isinstance(t, bool) and t > 0:
         return int(t)
-    return LOCAL_TIMEOUT if config.get("provider") in ("ollama", "neo-1", "neo-1-plus") else REQUEST_TIMEOUT
+    provider = config.get("provider")
+    info = PROVIDERS.get(provider, {})
+    per_provider = info.get("timeout")
+    # A gateway with its own upstream deadline (NeoOS: 45s upstream, 60s
+    # function) needs more than the 30s remote default, and Claude thinks
+    # through long answers before the first byte.
+    if isinstance(per_provider, (int, float)) and not isinstance(per_provider, bool) and per_provider > 0:
+        return int(per_provider)
+    return LOCAL_TIMEOUT if provider in ("ollama", "neo-1", "neo-1-plus") else REQUEST_TIMEOUT
 
 
-def extract_error_message(body):
+def _error_payload(body):
+    """The parsed JSON object of an error body, or {} when it is not JSON."""
     try:
         data = json.loads(body)
     except (json.JSONDecodeError, TypeError):
-        return one_line(body)
-    if isinstance(data, dict):
-        err = data.get("error")
-        if isinstance(err, dict):
-            for key in ("message", "detail", "msg"):
-                if isinstance(err.get(key), str) and err[key].strip():
-                    return one_line(err[key])
-        if isinstance(err, str) and err.strip():
-            return one_line(err)
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _one_line_safe(text, limit=220):
+    """one_line() for text that came from a server: control characters gone."""
+    return one_line(_display_safe(text), limit)
+
+
+def extract_error_message(body):
+    """The most useful sentence an error body offers.
+
+    Gateways answer with a machine code in "error" and the explanation a
+    human can act on in "message" (NeoOS puts the Korean guidance there).
+    Showing the code alone threw that guidance away, so the human text comes
+    first and the code rides along in parentheses.
+    """
+    data = _error_payload(body)
+    if not data:
+        return _one_line_safe(body)
+
+    err = data.get("error")
+    text = ""
+    if isinstance(err, dict):
+        for key in ("message", "detail", "msg"):
+            if isinstance(err.get(key), str) and err[key].strip():
+                text = err[key].strip()
+                break
+    if not text:
         for key in ("message", "detail", "msg"):
             if isinstance(data.get(key), str) and data[key].strip():
-                return one_line(data[key])
-    return one_line(body)
+                text = data[key].strip()
+                break
+    if not text and isinstance(err, str) and err.strip():
+        text = err.strip()
+
+    code = ""
+    if isinstance(err, str) and err.strip():
+        code = err.strip()
+    elif isinstance(err, dict) and isinstance(err.get("type"), str) and err["type"].strip():
+        code = err["type"].strip()
+    elif isinstance(data.get("code"), str) and data["code"].strip():
+        code = data["code"].strip()
+
+    extras = []
+    if code:
+        extras.append(code)
+    upstream = data.get("upstreamStatus")
+    if isinstance(upstream, int) and not isinstance(upstream, bool) and upstream:
+        # NeoOS puts the real provider status here; 429 there is why the
+        # request failed even though the gateway returned 502.
+        extras.append(f"업스트림 {upstream}")
+
+    if extras:
+        mark = f"({', '.join(extras)})"
+        text = f"{text} {mark}" if text else mark
+    if not text:
+        return _one_line_safe(body)
+    return _one_line_safe(text)
+
+
+def _format_reset_at(value):
+    """An ISO reset time as '12-07 00:00Z', or the raw text if unparsable."""
+    text = str(value).strip()
+    match = re.match(r"^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})", text)
+    if not match:
+        return _one_line_safe(text, 40)
+    _year, month, day, hour, minute = match.groups()
+    zone = "Z" if text.endswith(("Z", "+00:00")) else ""
+    return f"{month}-{day} {hour}:{minute}{zone}"
+
+
+def _window_label(value):
+    return {"weekly": "주간", "daily": "일간", "monthly": "월간"}.get(
+        str(value).strip().lower(), _one_line_safe(value, 20)
+    )
 
 
 def http_error_message(e, provider, model, endpoint):
@@ -724,6 +882,18 @@ def http_error_message(e, provider, model, endpoint):
             retry_after = ""
         if retry_after.isdigit():
             hint += f" (서버 안내: 약 {int(retry_after)}초 뒤 재시도)"
+        # Gateways without Retry-After (NeoOS) say which window ran out and
+        # when it resets; that is the only actionable part of a 429 there.
+        payload = _error_payload(body)
+        window = payload.get("window")
+        reset_at = payload.get("reset_at")
+        meta = []
+        if isinstance(window, str) and window.strip():
+            meta.append(f"{_window_label(window)} 한도")
+        if isinstance(reset_at, str) and reset_at.strip():
+            meta.append(f"{_format_reset_at(reset_at)} 리셋")
+        if meta:
+            hint += f" ({', '.join(meta)})"
     elif e.code == 400 and ("model" in (detail or "").lower()):
         hint = f"모델 이름을 확인하세요 (모델: {model})"
     elif e.code >= 500:
@@ -733,7 +903,7 @@ def http_error_message(e, provider, model, endpoint):
 
     msg = f"API 오류 {e.code}: {hint}"
     if detail and detail not in hint:
-        msg += f" — {one_line(detail, 140)}"
+        msg += f" — {_one_line_safe(detail, 140)}"
     if provider == "ollama" and not endpoint.startswith("http://localhost"):
         msg += " (Ollama는 보통 localhost:11434 에서 실행됩니다)"
     return msg
@@ -804,18 +974,34 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     urllib copies every header, Authorization included, onto the redirected
     request. The key is only kept when the redirect stays on the same host and
     port and never drops from https to http.
+
+    urllib also turns a POST into a GET on 301/302/303 and refuses 307/308
+    outright. Gateways redirect chat endpoints constantly (http→https, a
+    version path, a trailing slash), so the method and body are carried over
+    here and only the sensitive headers are dropped.
     """
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        new = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if new is None:
-            return None
+        newurl = newurl.replace(" ", "%20")
+        new = urllib.request.Request(
+            newurl,
+            data=req.data,
+            headers=dict(req.headers),
+            origin_req_host=req.origin_req_host,
+            unverifiable=True,
+            method=req.get_method(),
+        )
         old = urllib.parse.urlsplit(req.full_url)
         target = urllib.parse.urlsplit(newurl)
-        same_origin = (old.scheme, old.hostname, old.port) == (target.scheme, target.hostname, target.port)
+        try:
+            old_port, new_port = old.port, target.port
+        except ValueError:
+            old_port, new_port = None, None
+        same_origin = (old.scheme, old.hostname, old_port) == (target.scheme, target.hostname, new_port)
         downgrade = old.scheme == "https" and target.scheme != "https"
         if not same_origin or downgrade:
             new.remove_header("Authorization")
+            new.remove_header("Cookie")
         return new
 
 
@@ -864,21 +1050,30 @@ def _network_chat(messages, config):
 
     if not endpoint:
         raise AskError("엔드포인트가 비어 있습니다 — ask --config 로 다시 설정하세요.")
-    if not model:
+    if not model and not info.get("model_optional"):
         raise AskError("모델 이름이 비어 있습니다 — ask --config 또는 /model 로 지정하세요.")
-    if not api_key and provider not in ("ollama", "custom", "neo-1", "neo-1-plus"):
+    if not api_key and provider not in KEYLESS_PROVIDERS:
         raise AskError(
             "API 키가 없습니다 — `ask --config` 로 넣거나 export ASK_API_KEY='...' 하세요. "
             "로컬 모델을 쓰려면 /model ollama"
         )
     if not endpoint.lower().startswith(("http://", "https://")):
-        raise AskError(f"엔드포인트 형식이 올바르지 않습니다: {one_line(endpoint, 80)}")
+        # redact_url, not one_line: a schemeless gateway URL can still carry
+        # ?key=... and this line is printed to the user.
+        raise AskError(f"엔드포인트 형식이 올바르지 않습니다: {redact_url(endpoint)}")
     check_endpoint_security(endpoint)
 
-    payload = {"model": model, "messages": messages}
-    temperature = config.get("temperature")
-    if isinstance(temperature, (int, float)) and not isinstance(temperature, bool):
-        payload["temperature"] = temperature
+    if info.get("request_format") == "neoos":
+        # NeoOS /api/chat takes {mode, messages} and picks the model itself;
+        # sampling fields are not part of its contract.
+        payload = {"mode": info.get("mode", "ask"), "messages": messages}
+        if model:
+            payload["model"] = model
+    else:
+        payload = {"model": model, "messages": messages}
+        temperature = config.get("temperature")
+        if isinstance(temperature, (int, float)) and not isinstance(temperature, bool):
+            payload["temperature"] = temperature
     extra = dict(info.get("extra") or {})
     if isinstance(config.get("extra"), dict):
         extra.update(config["extra"])
@@ -944,7 +1139,14 @@ def _network_chat(messages, config):
 
     choices = data.get("choices")
     content = ""
-    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+    # Gateways that answer with a plain text key instead of choices
+    # (NeoOS: {"reply": "..."}). The provider name is tried first, then the
+    # generic key, so a custom OpenAI-compatible gateway can use it too.
+    for key in (info.get("response_key"), "reply"):
+        if key and isinstance(data.get(key), str) and data[key].strip():
+            content = data[key]
+            break
+    if not content and isinstance(choices, list) and choices and isinstance(choices[0], dict):
         message = choices[0].get("message")
         if isinstance(message, dict):
             # reasoning_content is the model's scratchpad, not its answer:
@@ -1092,28 +1294,192 @@ def confirm_run():
     return answer.strip().lower() in ("y", "yes")
 
 
+# Textual patterns that survive any tokenization of the command line.
 DANGEROUS_COMMAND_PATTERNS = (
     (re.compile(r":\s*\(\s*\)\s*\{[^}]*:\s*\|"), "포크 폭탄"),
-    (re.compile(r"\bmkfs(\.|\s|$)"), "파일시스템 포맷 (mkfs)"),
-    (re.compile(r"\bdd\b[^|;&]*\bof=/dev/"), "디스크 장치에 직접 쓰기 (dd of=/dev/)"),
-    (re.compile(r">>?\s*/dev/(sd|hd|nvme|mmcblk|vd)"), "디스크 장치에 직접 쓰기"),
-    (re.compile(r"\brm\b[^|;&]*(-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r)[^|;&]*\s(/|/\*|~|\$HOME)(\s|$)"),
-     "루트·홈 전체 삭제 (rm -rf)"),
-    (re.compile(r"\bchmod\b[^|;&]*-R[^|;&]*\s+777\s+/(\s|$)"), "루트 권한 전체 개방 (chmod -R 777 /)"),
+    (re.compile(r">>?\s*/dev/(sd|hd|nvme|mmcblk|vd|disk)"), "디스크 장치에 직접 쓰기"),
 )
+
+# Targets whose deletion (or recursive permission change) is never a routine
+# cleanup, however the command is spelled. Compared after _norm_target(), which
+# strips quotes and a trailing slash, so "/", "/*", "~", "~/", "$HOME/" and
+# "/usr/" all land in this set.
+ROOT_TARGETS = frozenset({
+    "/", "/*", "~", "~/*", "$HOME", "$HOME/*",
+    "/usr", "/usr/*", "/etc", "/etc/*", "/var", "/var/*",
+    "/bin", "/bin/*", "/sbin", "/sbin/*", "/boot", "/boot/*",
+    "/lib", "/lib/*", "/lib64", "/lib64/*", "/opt", "/opt/*",
+    "/root", "/root/*", "/home", "/home/*", "/dev", "/dev/*",
+    "/proc", "/proc/*", "/sys", "/sys/*",
+})
+
+# Commands that destroy data depending on their arguments are found by name
+# inside each segment, so a wrapper in front of them (sudo, env, xargs) does
+# not hide them; see _segment_danger().
+
+
+def _shell_segments(cmd):
+    """Split a command line on the shell operators that start a new command.
+
+    Quotes are respected, so `echo "a && b"` stays one segment. Newlines,
+    `;`, `|`, `&`, `&&` and `||` all begin a new command.
+    """
+    text = str(cmd)
+    segments, buf = [], []
+    quote, escape = "", False
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if escape:
+            buf.append(ch)
+            escape = False
+        elif ch == "\\" and quote != "'":
+            buf.append(ch)
+            escape = True
+        elif quote:
+            buf.append(ch)
+            if ch == quote:
+                quote = ""
+        elif ch in ("'", '"'):
+            buf.append(ch)
+            quote = ch
+        elif ch == "\n":
+            segments.append("".join(buf))
+            buf = []
+        elif text.startswith("&&", i) or text.startswith("||", i):
+            segments.append("".join(buf))
+            buf = []
+            i += 1
+        elif ch in (";", "|", "&"):
+            segments.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+    segments.append("".join(buf))
+    return [seg for seg in segments if seg.strip()]
+
+
+def _shell_tokens(segment):
+    """Word-split one segment with quotes removed; never raises on bad quotes."""
+    try:
+        return shlex.split(segment, comments=False, posix=True)
+    except ValueError:
+        # An unbalanced quote is not invalid for a shell: drop the quotes and
+        # keep judging the words rather than letting the guard fail open.
+        return re.sub(r"[\"']", " ", segment).split()
+
+
+def _norm_target(token):
+    """A deletion target in the form ROOT_TARGETS uses: no quotes, no trailing /."""
+    text = str(token).strip().strip("'\"")
+    text = text.replace("${HOME}", "$HOME")
+    if text and not text.strip("/"):
+        return "/"
+    if text.endswith("/"):
+        text = text.rstrip("/") or "/"
+    return text
+
+
+def _split_flags(args):
+    """Separate flags from positionals, expanding -rf into -r and -f."""
+    flags, rest = set(), []
+    positional_only = False
+    for token in args:
+        if positional_only:
+            rest.append(token)
+        elif token == "--":
+            positional_only = True
+        elif token.startswith("--") and len(token) > 2:
+            flags.add(token.split("=", 1)[0])
+        elif token.startswith("-") and len(token) > 1:
+            flags.update("-" + ch for ch in token[1:] if ch.isalpha())
+        else:
+            rest.append(token)
+    return flags, rest
+
+
+def _is_recursive(flags):
+    return "-r" in flags or "-R" in flags or "--recursive" in flags
+
+
+def _segment_danger(tokens, cwd_at_root):
+    """Why this one shell segment must always stop for a human, or None.
+
+    Judged on words, not on the raw line: quotes are already gone, a wrapper
+    (sudo/env/command/xargs/nohup) is skipped by looking for the tool name
+    rather than the first word, `-r -f` and `-rf` are the same thing, and a
+    target is compared after its trailing slash is removed.
+    """
+    for idx, token in enumerate(tokens):
+        tool = token.rsplit("/", 1)[-1]
+        args = tokens[idx + 1:]
+        if tool.startswith("mkfs"):
+            return "파일시스템 포맷 (mkfs)"
+        if tool == "dd":
+            if any(arg.startswith("of=/dev/") for arg in args):
+                return "디스크 장치에 직접 쓰기 (dd of=/dev/)"
+        elif tool in ("wipefs", "shred", "blkdiscard"):
+            if any(arg.startswith("/dev/") for arg in args):
+                return "디스크 장치 지우기"
+        elif tool == "chmod":
+            flags, rest = _split_flags(args)
+            targets = [_norm_target(item) for item in rest]
+            if _is_recursive(flags) and any(item in ROOT_TARGETS for item in targets):
+                return "루트 권한 전체 개방 (chmod -R)"
+        elif tool == "chown":
+            flags, rest = _split_flags(args)
+            targets = [_norm_target(item) for item in rest]
+            if _is_recursive(flags) and any(item in ROOT_TARGETS for item in targets):
+                return "루트 소유자 변경 (chown -R)"
+        elif tool == "truncate":
+            flags, rest = _split_flags(args)
+            if any(_norm_target(item) in ROOT_TARGETS for item in rest):
+                return "루트 파일 비우기 (truncate)"
+        elif tool in ("rm", "rmdir"):
+            flags, rest = _split_flags(args)
+            targets = [_norm_target(item) for item in rest]
+            if any(item in ROOT_TARGETS for item in targets):
+                return "루트·홈 전체 삭제"
+            # `*` deletes everything in the current folder; with a recursive
+            # delete, or after a `cd /`, that is the filesystem itself.
+            if any(item in ("*", "./*") for item in targets):
+                if _is_recursive(flags) or cwd_at_root:
+                    return "폴더 전체 삭제 (" + ("cd 로 옮긴 루트" if cwd_at_root else "rm -r *") + ")"
+            if cwd_at_root and _is_recursive(flags):
+                return "루트·홈 디렉터리에서의 재귀 삭제"
+    return None
 
 
 def dangerous_command_reason(cmd):
     """Why this command must always stop for a human, or None.
 
     The system prompt asks the model not to propose such commands, but a
-    prompt is not a guardrail: -y skips the normal confirmation, so these
-    patterns are checked in code and confirmed even then. Plain `rm -rf`
-    of a specific folder is a legitimate cleanup and is not matched.
+    prompt is not a guardrail: -y skips the normal confirmation, so these are
+    checked in code and confirmed even then. Plain `rm -rf` of a specific
+    folder is a legitimate cleanup and is not matched.
     """
+    text = str(cmd)
     for pattern, label in DANGEROUS_COMMAND_PATTERNS:
-        if pattern.search(cmd):
+        if pattern.search(text):
             return label
+    cwd_at_root = False
+    for segment in _shell_segments(text):
+        tokens = _shell_tokens(segment)
+        if not tokens:
+            continue
+        # Track `cd /` (or `cd ~`, `cd /usr`) so a following `rm -rf *` is
+        # judged against the directory it would really empty.
+        for idx, token in enumerate(tokens):
+            if token.rsplit("/", 1)[-1] != "cd":
+                continue
+            rest = [item for item in tokens[idx + 1:] if not item.startswith("-")]
+            target = _norm_target(rest[0]) if rest else "~"
+            cwd_at_root = target in ROOT_TARGETS
+            break
+        reason = _segment_danger(tokens, cwd_at_root)
+        if reason:
+            return reason
     return None
 
 
@@ -1180,9 +1546,15 @@ def single_shot(query, config, args):
         return 0
 
     danger = dangerous_command_reason(cmd)
+    multiline = "\n" in cmd
     if danger:
         # -y skips the normal confirmation, never this one.
         print(f"  {paint('⚠ 위험할 수 있는 명령입니다: ' + danger, RED, BOLD)}")
+        should_run = confirm_run()
+    elif multiline:
+        # The warning above asks the user to check a multi-command line, but
+        # -y used to run it anyway. Several commands are never run unconfirmed.
+        print(f"  {paint('⚠ 줄바꿈 명령이라 -y 를 주어도 확인을 받습니다.', YELLOW)}")
         should_run = confirm_run()
     else:
         should_run = True if args.yes else confirm_run()
@@ -1332,15 +1704,21 @@ def switch_model(config, arg):
             if name == "custom":
                 continue
             mark = "←" if name == config.get("provider") else " "
-            key_note = "" if name in ("ollama", "neo-1", "neo-1-plus") else (" 키 있음" if config.get("keys", {}).get(name) or _clean_str(os.environ.get(info["env_key"])) or (name == DEFAULT_CONFIG["provider"] and _clean_str(os.environ.get("ASK_API_KEY"))) else " 키 필요")
-            print(f"    {mark} {paint(name, CYAN)}: {info['default_model']}" + (paint(key_note, DIM) if key_note else ""))
+            if name in ("ollama", "neo-1", "neo-1-plus"):
+                key_note = ""
+            elif name == "neoos":
+                key_note = " 토큰 선택"
+            else:
+                key_note = " 키 있음" if config.get("keys", {}).get(name) or _clean_str(os.environ.get(info["env_key"])) or (name == DEFAULT_CONFIG["provider"] and _clean_str(os.environ.get("ASK_API_KEY"))) else " 키 필요"
+            shown = info["default_model"] or "(서버가 고름)"
+            print(f"    {mark} {paint(name, CYAN)}: {shown}" + (paint(key_note, DIM) if key_note else ""))
         print()
         return config
 
     if arg.lower() in PROVIDERS:
         name = arg.lower()
         info = PROVIDERS[name]
-        if name not in ("ollama", "custom", "neo-1", "neo-1-plus"):
+        if name not in KEYLESS_PROVIDERS:
             # Same rule as load_config: a whitespace-only env value is no key.
             # ASK_API_KEY counts only for the default provider, as in load_config.
             has_key = bool(config.get("keys", {}).get(name) or _clean_str(os.environ.get(info["env_key"])) or (name == DEFAULT_CONFIG["provider"] and _clean_str(os.environ.get("ASK_API_KEY"))))
@@ -1389,18 +1767,31 @@ def chat_turn(session, config, text):
         print(paint("✖ " + str(e), RED))
         if e.code == 130:
             print(paint("  (세션은 그대로 이어집니다)", DIM))
+            return
+        # The request failed, but dropping the question erased the turn from
+        # the saved session, so the next message lost the context the user
+        # had just typed. Keep it; only the answer is missing. (A cancelled
+        # request is not a failed turn.)
+        session["messages"].append({"role": "user", "content": text})
+        session["provider"] = config.get("provider", "")
+        session["model"] = config.get("model", "")
+        save_session(session)
         return
     finally:
         clear_line()
 
+    safe = _strip_control(content)
+    if safe != content:
+        warn("답변에 터미널 제어문자가 있어 지우고 표시했습니다.")
+
     session["messages"].append({"role": "user", "content": text})
-    session["messages"].append({"role": "assistant", "content": content})
+    session["messages"].append({"role": "assistant", "content": safe})
     session["provider"] = config.get("provider", "")
     session["model"] = config.get("model", "")
     save_session(session)
 
     print()
-    print(content)
+    print(safe)
     if isinstance(usage, dict):
         total = _num(usage.get("total_tokens")) or (
             _num(usage.get("prompt_tokens")) + _num(usage.get("completion_tokens")) +
@@ -1424,7 +1815,7 @@ def read_chat_line():
 
 def chat_loop(config, initial=None):
     session = new_session(config)
-    key_missing = config.get("provider") not in ("ollama", "custom", "neo-1", "neo-1-plus") and not config.get("api_key")
+    key_missing = config.get("provider") not in KEYLESS_PROVIDERS and not config.get("api_key")
 
     print()
     print(paint("╭ ask chat", BOLD, CYAN) + paint(f" ─ {config.get('provider')} · {config.get('model')}", DIM))
@@ -1527,17 +1918,19 @@ def run_config_wizard():
     print("사용할 AI 제공자를 선택하세요:")
     print(f"  {paint('1', CYAN, BOLD)}) Groq     — 초고속·무료 티어 (openai/gpt-oss-120b) {paint('추천', GREEN)}")
     print(f"  {paint('2', CYAN, BOLD)}) Gemini   — 구글 무료 티어 (gemini-4-hydrogen)")
-    print(f"  {paint('3', CYAN, BOLD)}) OpenAI   — 유료 (gpt-6.1-sol)")
+    print(f"  {paint('3', CYAN, BOLD)}) OpenAI   — 유료 (gpt-6.2-sol)")
     print(f"  {paint('4', CYAN, BOLD)}) Claude   — 유료 (claude-fable-5-2)")
     print(f"  {paint('5', CYAN, BOLD)}) DeepSeek — 유료·저렴 (deepseek-flash)")
     print(f"  {paint('6', CYAN, BOLD)}) Ollama   — 로컬 모델, API 키 불필요 (qwen3.5:9b) {paint('로컬 우선', MAGENTA)}")
     print(f"  {paint('7', CYAN, BOLD)}) Neo-1    — 내 모델 (로컬 Ollama, 키 불필요)")
     print(f"  {paint('8', CYAN, BOLD)}) Neo-1 Plus — 내 모델 2회차 (로컬 Ollama, 키 불필요)")
     print(f"  {paint('9', CYAN, BOLD)}) 사용자 지정 — OpenAI 호환 엔드포인트 직접 입력")
+    print(f"  {paint('10', CYAN, BOLD)}) NeoOS    — 내 서버 /api/chat (무료, 토큰 선택) {paint('내 서버', MAGENTA)}")
+    print(f"  {paint('11', CYAN, BOLD)}) OpenRouter — 무료 모델 하루 50회 (google/gemma-4-31b-it:free)")
     print()
 
-    choice = prompt_input(paint("선택 [1-9] (기본: 1): ", BOLD), "1")
-    provider_map = {"1": "groq", "2": "gemini", "3": "openai", "4": "claude", "5": "deepseek", "6": "ollama", "7": "neo-1", "8": "neo-1-plus", "9": "custom"}
+    choice = prompt_input(paint("선택 [1-11] (기본: 1): ", BOLD), "1")
+    provider_map = {"1": "groq", "2": "gemini", "3": "openai", "4": "claude", "5": "deepseek", "6": "ollama", "7": "neo-1", "8": "neo-1-plus", "9": "custom", "10": "neoos", "11": "openrouter"}
     if choice not in provider_map:
         warn(f"알 수 없는 선택 '{one_line(choice, 20)}' — 기본값 1번(Groq)으로 진행합니다.")
     provider = provider_map.get(choice, "groq")
@@ -1555,6 +1948,10 @@ def run_config_wizard():
         api_key = prompt_secret(paint("API 키 (없으면 그냥 Enter): ", BOLD))
     elif provider in ("ollama", "neo-1", "neo-1-plus"):
         print(paint("  · 로컬 Ollama에서 돌아갑니다 (무제한·키 없음).", DIM))
+    elif provider == "neoos":
+        # Anonymous calls work; the token only raises the quota, so it is read
+        # from NEOOS_TOKEN instead of being asked for here.
+        print(paint("  · NeoOS /api/chat 으로 보냅니다. 토큰 없이도 익명(10분에 30회)으로 동작하고, 로그인 토큰은 NEOOS_TOKEN 환경변수로 넣어 두면 주간 한도 40회가 적용됩니다.", DIM))
     else:
         api_key = prompt_secret(paint(f"{info['label']} API 키 (나중에 넣어도 됩니다): ", BOLD))
         if not api_key:
@@ -1563,7 +1960,10 @@ def run_config_wizard():
             else:
                 print(paint(f"  · 키를 비워 두면 환경변수 {info['env_key']} 를 씁니다. (ASK_API_KEY 는 기본 제공자 전용입니다)", DIM))
 
-    model = prompt_input(paint(f"모델 이름 (기본: {info['default_model']}): ", BOLD), info["default_model"])
+    if info.get("model_optional"):
+        model = prompt_input(paint("모델 이름 (비우면 서버가 고름): ", BOLD), "")
+    else:
+        model = prompt_input(paint(f"모델 이름 (기본: {info['default_model']}): ", BOLD), info["default_model"])
     if any(ch.isspace() for ch in model):
         raise AskError("모델 이름에 공백이 들어갈 수 없습니다.")
     if provider == "ollama":
