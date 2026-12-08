@@ -281,8 +281,13 @@ def ensure_dir(path):
 
 
 def one_line(text, limit=220):
-    """Collapse any text (multi-line JSON bodies included) into a single clean line."""
-    flat = " ".join(str(text).split())
+    """Collapse any text (multi-line JSON bodies included) into a single clean line.
+
+    Control characters are blanked first: server error text is printed to
+    the terminal verbatim, and an ESC or BEL smuggled into an API error
+    body must not reach it as a live escape sequence.
+    """
+    flat = " ".join(re.sub(r"[\x00-\x1f\x7f]", " ", str(text)).split())
     return flat if len(flat) <= limit else flat[:limit] + "…"
 
 
@@ -292,9 +297,12 @@ def _display_safe(text):
     A model-proposed command carrying \r or escape sequences could rewrite
     the terminal line it is printed on and hide its real content behind the
     confirmation prompt. Newlines survive (multi-line commands already get
-    their own warning); every other C0/DEL character becomes a space.
+    their own warning); every other C0/DEL character becomes a space, and so
+    do Unicode format characters (category Cf — bidi overrides like U+202E
+    reorder what the terminal shows without changing the bytes that run).
     """
-    return re.sub(r"[\x00-\x09\x0b-\x1f\x7f]", " ", str(text))
+    cleaned = re.sub(r"[\x00-\x09\x0b-\x1f\x7f]", " ", str(text))
+    return "".join(" " if unicodedata.category(ch) == "Cf" else ch for ch in cleaned)
 
 
 def ensure_private_dir(path):
@@ -364,12 +372,17 @@ def read_json_dict(path):
             raise ValueError("최상위가 객체가 아님")
         return data
     except (json.JSONDecodeError, ValueError, UnicodeDecodeError, OSError) as e:
-        backup = f"{path}.corrupt-{time.time_ns()}"
-        try:
-            os.replace(path, backup)
-            warn(f"{os.path.basename(path)} 파일이 손상되어 백업하고 기본값으로 시작합니다 ({one_line(e)}).")
-        except OSError:
-            warn(f"{os.path.basename(path)} 파일이 손상되었습니다 ({one_line(e)}).")
+        if os.path.isfile(path):
+            backup = f"{path}.corrupt-{time.time_ns()}"
+            try:
+                os.replace(path, backup)
+                warn(f"{os.path.basename(path)} 파일이 손상되어 백업하고 기본값으로 시작합니다 ({one_line(e)}).")
+            except OSError:
+                warn(f"{os.path.basename(path)} 파일이 손상되었습니다 ({one_line(e)}).")
+        else:
+            # A directory (or other non-file) sitting at the path is not a
+            # corrupt file: renaming it away would move the user's folder.
+            warn(f"{os.path.basename(path)} 파일을 읽을 수 없어 기본값으로 시작합니다 ({one_line(e)}).")
         return {}
 
 
@@ -511,8 +524,16 @@ def date_key(ts=None):
 
 def _num(value):
     # Counts and token totals are never negative; a buggy server field must
-    # not be able to push the day's totals below zero.
-    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+    # not be able to push the day's totals below zero. Some gateways report
+    # token counts as JSON floats (100.0): an integral float is a real count,
+    # and dropping it made record_usage invent char-based estimates instead.
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return value if value >= 0 else 0
+    if isinstance(value, float) and math.isfinite(value) and value >= 0 and value == int(value):
+        return int(value)
+    return 0
 
 
 def _finite_num(value):
@@ -680,7 +701,19 @@ def provider_timeout(config):
     t = config.get("timeout")
     if isinstance(t, (int, float)) and not isinstance(t, bool) and t > 0:
         return int(t)
-    return LOCAL_TIMEOUT if config.get("provider") in ("ollama", "neo-1", "neo-1-plus") else REQUEST_TIMEOUT
+    if config.get("provider") in ("ollama", "neo-1", "neo-1-plus"):
+        return LOCAL_TIMEOUT
+    # A custom endpoint on this machine or the LAN is a local model too —
+    # the wizard's own example points "custom" at a LAN Ollama — and the
+    # 30s remote budget is too short for a phone-hosted model to answer.
+    endpoint = _clean_str(config.get("endpoint"))
+    if endpoint:
+        try:
+            if is_local_host(urllib.parse.urlsplit(endpoint).hostname):
+                return LOCAL_TIMEOUT
+        except ValueError:
+            pass
+    return REQUEST_TIMEOUT
 
 
 def extract_error_message(body):
@@ -734,8 +767,16 @@ def http_error_message(e, provider, model, endpoint):
     msg = f"API 오류 {e.code}: {hint}"
     if detail and detail not in hint:
         msg += f" — {one_line(detail, 140)}"
-    if provider == "ollama" and not endpoint.startswith("http://localhost"):
-        msg += " (Ollama는 보통 localhost:11434 에서 실행됩니다)"
+    if provider == "ollama":
+        # 127.0.0.1, [::1] and LAN addresses are just as local as the
+        # literal name; the old startswith("http://localhost") test appended
+        # the "check your address" hint to perfectly good local endpoints.
+        try:
+            ollama_local = is_local_host(urllib.parse.urlsplit(endpoint).hostname)
+        except ValueError:
+            ollama_local = False
+        if not ollama_local:
+            msg += " (Ollama는 보통 localhost:11434 에서 실행됩니다)"
     return msg
 
 
@@ -764,7 +805,11 @@ def redact_url(url):
     try:
         parts = urllib.parse.urlsplit(text)
     except ValueError:
-        return one_line(text.split("?")[0], 80)
+        # Unparseable (e.g. a broken IPv6 literal): strip the query by hand,
+        # and any userinfo password with it — the raw fallback used to print
+        # "user:secret@" straight into the error message.
+        base = re.sub(r"(://[^:/@\s]+:)[^@\s]*@", r"\1***@", text.split("?")[0])
+        return one_line(base, 80)
     host = parts.hostname or ""
     try:
         port = parts.port
@@ -827,11 +872,13 @@ SECRET_ENV_NAMES = {
     # The same secrets under their bare names (no prefix to hang a suffix on).
     "API_KEY", "APIKEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD",
     "PRIVATE_KEY", "ACCESS_TOKEN", "AUTH_TOKEN", "CREDENTIALS",
+    # Standard password variables with neither a known prefix nor suffix.
+    "PGPASSWORD", "MYSQL_PWD",
 }
 SECRET_ENV_SUFFIXES = (
     "_API_KEY", "_APIKEY", "_ACCESS_TOKEN", "_AUTH_TOKEN",
     "_TOKEN", "_SECRET", "_PASSWORD", "_PRIVATE_KEY", "_CREDENTIALS",
-    "_KEY",
+    "_KEY", "_PASS",
 )
 
 
@@ -1093,13 +1140,22 @@ def confirm_run():
 
 
 DANGEROUS_COMMAND_PATTERNS = (
-    (re.compile(r":\s*\(\s*\)\s*\{[^}]*:\s*\|"), "포크 폭탄"),
-    (re.compile(r"\bmkfs(\.|\s|$)"), "파일시스템 포맷 (mkfs)"),
-    (re.compile(r"\bdd\b[^|;&]*\bof=/dev/"), "디스크 장치에 직접 쓰기 (dd of=/dev/)"),
-    (re.compile(r">>?\s*/dev/(sd|hd|nvme|mmcblk|vd)"), "디스크 장치에 직접 쓰기"),
-    (re.compile(r"\brm\b[^|;&]*(-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r)[^|;&]*\s(/|/\*|~|\$HOME)(\s|$)"),
+    # A fork bomb under any function name: the body calls the function
+    # itself through a pipe and backgrounds it ( :(){ :|:& };: ).
+    (re.compile(r"([^\s(){};|&]+)\s*\(\s*\)\s*\{\s*\1\s*(?:\|\s*\1\s*)*&"), "포크 폭탄"),
+    (re.compile(r"\b(mkfs(\.|\s|$)|mke2fs\b)"), "파일시스템 포맷 (mkfs)"),
+    # of=/dev/null and friends are the standard scratch targets, not disks.
+    (re.compile(r"\bdd\b[^|;&]*\bof=/dev/(?!null\b|zero\b|full\b|tty\b|stdin\b|stdout\b|stderr\b|random\b|urandom\b)"),
+     "디스크 장치에 직접 쓰기 (dd of=/dev/)"),
+    (re.compile(r">>?\s*/dev/(sd|hd|nvme|mmcblk|vd|disk)"), "디스크 장치에 직접 쓰기"),
+    # -r and -f may arrive as one flag (-rf), split (-r -f), or long options;
+    # the target may be spelled /, //, /., /*, ~, ~/, ~user, $HOME/ or ${HOME}.
+    (re.compile(r"\brm\b(?=[^|;&]*(?:\s-[a-zA-Z]*r|\s--recursive\b))(?=[^|;&]*(?:\s-[a-zA-Z]*f|\s--force\b))[^|;&]*\s((?:/|~[^/\s]*|\$HOME|\$\{HOME\})/?\.*|/\*)(\s|$)"),
      "루트·홈 전체 삭제 (rm -rf)"),
-    (re.compile(r"\bchmod\b[^|;&]*-R[^|;&]*\s+777\s+/(\s|$)"), "루트 권한 전체 개방 (chmod -R 777 /)"),
+    # -R and the mode in any order (chmod 777 -R / counts too); 0777 and
+    # a+rwx spell the same mode, and /* opens everything under root too.
+    (re.compile(r"\bchmod\b(?=[^|;&]*(?:-R|--recursive))(?=[^|;&]*(?:0?777|a\+rwx)\b)[^|;&]*\s+/(?:\*|/)?(\s|$)"),
+     "루트 권한 전체 개방 (chmod -R 777 /)"),
 )
 
 
@@ -1245,7 +1301,16 @@ def prune_sessions():
         return
     if len(files) <= MAX_SESSIONS:
         return
-    files.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+
+    def _mtime(path):
+        # A file pruned by another ask process between listdir and stat
+        # must not crash the sort (and with it the chat that is saving).
+        try:
+            return os.path.getmtime(path)
+        except OSError:
+            return 0.0
+
+    files.sort(key=_mtime, reverse=True)
     for path in files[MAX_SESSIONS:]:
         try:
             os.remove(path)
@@ -1268,7 +1333,11 @@ def list_sessions(limit=10):
         items.append((mtime, path))
     items.sort(reverse=True)
     sessions = []
-    for _mtime, path in items[:limit]:
+    for _mtime, path in items:
+        if len(sessions) >= limit:
+            break
+        # Filter first, count second: slicing before this loop let corrupt
+        # files eat the slots of valid sessions further down the list.
         data = read_json_quiet(path)
         if not data:
             continue
@@ -1433,28 +1502,36 @@ def chat_loop(config, initial=None):
         print(paint("  ⚠ API 키가 없습니다. ask --config 로 넣거나 /model ollama 로 로컬 모델을 쓰세요.", YELLOW))
     print()
 
-    if initial:
-        print(paint(f"› {initial}", DIM))
-        chat_turn(session, config, initial)
-
+    # The first message goes through the same loop as every later line:
+    # sending it straight to chat_turn used to ship a leading "/help" or
+    # "/model ..." to the API as a chat message (and bill it) instead of
+    # running it as the command it is.
+    pending = initial
     while True:
-        try:
-            line = read_chat_line()
-        except KeyboardInterrupt:
-            print()
-            print(paint("채팅을 종료합니다." if not session.get("messages") else "채팅을 종료합니다. 세션은 저장했습니다.", YELLOW))
-            break
-        except EOFError:
-            print()
-            break
+        if pending is not None:
+            line, pending = pending, None
+            print(paint(f"› {line}", DIM))
+        else:
+            try:
+                line = read_chat_line()
+            except KeyboardInterrupt:
+                print()
+                print(paint("채팅을 종료합니다." if not session.get("messages") else "채팅을 종료합니다. 세션은 저장했습니다.", YELLOW))
+                break
+            except EOFError:
+                print()
+                break
 
         line = line.strip()
         if not line:
             continue
 
         if line.startswith("/"):
-            head, _, rest = line.partition(" ")
-            head = head.lower()
+            # split(None, ...) so a tab works as the separator too;
+            # partition(" ") sent "/model\tgroq" to the unknown-command bin.
+            parts = line.split(None, 1)
+            head = parts[0].lower()
+            rest = parts[1] if len(parts) > 1 else ""
             if head in ("/exit", "/quit", "/q"):
                 break
             if head == "/help":
@@ -1545,6 +1622,14 @@ def run_config_wizard():
 
     config = load_config()
     endpoint = info["endpoint"]
+    if provider != "custom" and config.get("provider") == provider \
+            and _clean_str(config.get("endpoint")) and config["endpoint"] != endpoint:
+        # Re-running the wizard for the same provider must not silently
+        # throw away a hand-set endpoint (a proxy, a LAN relay) that the
+        # wizard never asks about — the same rule as every other setting
+        # it preserves below.
+        endpoint = config["endpoint"]
+        print(paint(f"  · 기존 엔드포인트를 유지합니다: {redact_url(endpoint)}", DIM))
     api_key = ""
 
     if provider == "custom":

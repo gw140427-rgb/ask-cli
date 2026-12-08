@@ -214,12 +214,12 @@ ollama pull qwen3.5:9b
 ollama serve
 
 # 2) ask 를 로컬로 전환
-ask --config      # 5번 선택
+ask --config      # 6번 선택
 # 또는 채팅에서: /model ollama
 ```
 
 - 엔드포인트 기본: `http://localhost:11434/v1/chat/completions`
-- 다른 기기·다른 포트에서 돌리면 `ask --config` → 6번(사용자 지정)에서 URL을 넣으세요.
+- 다른 기기·다른 포트에서 돌리면 `ask --config` → 9번(사용자 지정)에서 URL을 넣으세요.
 - 로컬은 타임아웃이 180초로 넉넉합니다 (`config.json`의 `timeout`으로 조정).
 
 ---
