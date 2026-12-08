@@ -99,14 +99,24 @@ else
 fi
 
 if [ -n "$CHECKSUM_FILE" ]; then
-    expected="$(awk 'NR==1 {print $1}' "$CHECKSUM_FILE")"
-    actual=""
-    if command -v sha256sum >/dev/null 2>&1; then
-        actual="$(sha256sum "$TMP_FILE" | awk '{print $1}')"
-    elif command -v shasum >/dev/null 2>&1; then
-        actual="$(shasum -a 256 "$TMP_FILE" | awk '{print $1}')"
+    # Read the first field with shell builtins only: awk is missing on some
+    # minimal images, and with `set -e` its absence used to abort the whole
+    # install with nothing but "awk: command not found".
+    expected=""
+    if [ -r "$CHECKSUM_FILE" ]; then
+        IFS=' ' read -r expected _rest < "$CHECKSUM_FILE" || true
+        expected="${expected%$'\r'}"
     fi
-    if [ -z "$actual" ]; then
+    sum_line=""
+    if command -v sha256sum >/dev/null 2>&1; then
+        sum_line="$(sha256sum "$TMP_FILE")"
+    elif command -v shasum >/dev/null 2>&1; then
+        sum_line="$(shasum -a 256 "$TMP_FILE")"
+    fi
+    actual="${sum_line%% *}"
+    if [ -z "$expected" ]; then
+        die "체크섬 파일에서 해시를 읽지 못했습니다: $CHECKSUM_FILE"
+    elif [ -z "$actual" ]; then
         warn "==> sha256 도구가 없어 체크섬 검증을 건너뜁니다."
     elif [ "$actual" != "$expected" ]; then
         die "체크섬이 일치하지 않습니다. 받은 파일이 변조됐을 수 있어 설치를 중단합니다."
