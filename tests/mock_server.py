@@ -151,6 +151,8 @@ class Handler(BaseHTTPRequestHandler):
             return command({"command": "echo one\necho two", "explanation": "두 줄"})
         if mode == "RMROOT":
             return command({"command": "rm -rf /", "explanation": "위험"})
+        if mode == "SHELL":
+            return command({"command": "printf 'shell=%s\\n' \"$0\"", "explanation": "셸 확인"})
         if mode == "REPLY":
             # NeoOS /api/chat: a plain text key, no choices array.
             return self._send(200, {

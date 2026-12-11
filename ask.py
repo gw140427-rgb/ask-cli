@@ -68,6 +68,20 @@ v1.3.7: bug + security sweep — redirects keep the POST method and body
         error line, a failed turn keeps its user message in the session,
         Claude gets a 90s default timeout, Gemini's unpublished free limit
         is shown as unknown, and install.sh reads the checksum without awk.
+v1.3.9: bug-fix release — the limits gauge sums the whole week for a
+        weekly-limit provider instead of comparing one day with a weekly
+        cap, /model custom refuses to switch without a saved endpoint
+        (it used to leave an empty endpoint that broke every later run),
+        chat history is normalized to alternating roles (a failed turn no
+        longer sends two user messages in a row to Claude/Gemini-style
+        endpoints), the config wizard no longer rewrites the whole config
+        on a bad menu pick, retired o-series and gpt-5-pro model IDs plus
+        dated snapshots migrate automatically, a proposed command falls
+        back to the login shell when $SHELL is unset, the dangerous-command
+        guard also covers paths inside system roots (/etc/passwd,
+        /usr/local/..., /var/...), a failed session save is reported
+        instead of claimed, 3xx redirect errors say what to check, and
+        README/CHANGELOG catch up with v1.3.8.
 """
 
 import argparse
@@ -89,9 +103,9 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta
 
-VERSION = "1.3.8"
+VERSION = "1.3.9"
 
 # ASK_HOME lets you move the whole config dir (used by tests and portable installs).
 CONFIG_DIR = os.path.expanduser(os.environ.get("ASK_HOME") or "~/.config/ask")
@@ -304,6 +318,15 @@ OLD_MODELS = {
     ("openai", "gpt-5"): "gpt-6.2-sol",
     ("openai", "gpt-5-mini"): "gpt-6.1-terra",
     ("openai", "gpt-5-nano"): "gpt-6-luna",
+    # gpt-5-pro, o3 and o3-pro shut down on the same date (2026-12-11); the
+    # o-series and o4-mini were already on their way out before that.
+    ("openai", "gpt-5-pro"): "gpt-6.2-sol",
+    ("openai", "o3"): "gpt-6.2-sol",
+    ("openai", "o3-pro"): "gpt-6.2-sol",
+    ("openai", "o3-mini"): "gpt-6-luna",
+    ("openai", "o1"): "gpt-6.2-sol",
+    ("openai", "o1-mini"): "gpt-6-luna",
+    ("openai", "o4-mini"): "gpt-6-luna",
     # Gemini: 2.5 has routed to the 3.x models since 2026-12-01, and argon
     # is retired on 2026-12-15 (its requests move to carbon at 2x the price).
     ("gemini", "gemini-2.5-pro"): "gemini-3.8-flash",
@@ -317,6 +340,25 @@ OLD_MODELS = {
     ("deepseek", "deepseek-chat"): "deepseek-flash",
     ("deepseek", "deepseek-reasoner"): "deepseek-flash",
 }
+
+# A dated snapshot (gpt-5-2025-08-07, gpt-4o-2024-08-06) is retired with the
+# model it snapshots, and users do have those names saved in config.json.
+SNAPSHOT_SUFFIX_RE = re.compile(r"-\d{4}-\d{2}-\d{2}$")
+
+
+def replaced_model(provider, model):
+    """The live replacement ID for a retired model, or "" when it is current.
+
+    The exact ID is tried first, then the same ID with a trailing date suffix
+    removed, so `gpt-5-2025-08-07` follows `gpt-5` to its replacement instead
+    of being sent to an endpoint that retired it.
+    """
+    key = str(model).strip().lower()
+    for candidate in (key, SNAPSHOT_SUFFIX_RE.sub("", key)):
+        replacement = OLD_MODELS.get((provider, candidate))
+        if replacement:
+            return replacement
+    return ""
 
 
 class AskError(Exception):
@@ -553,8 +595,8 @@ def load_config():
     if isinstance(raw.get("extra"), dict):
         config["extra"] = dict(raw["extra"])
 
-    # Retired model IDs -> current ones (and persist it once).
-    migrated = OLD_MODELS.get((config["provider"], config["model"].lower()))
+    # Retired model IDs (dated snapshots included) -> current ones, persisted once.
+    migrated = replaced_model(config["provider"], config["model"])
     if migrated and migrated != config["model"]:
         old = config["model"]
         config["model"] = migrated
@@ -649,6 +691,30 @@ def empty_bucket():
 def load_usage():
     data = read_json_dict(USAGE_PATH)
     return {k: v for k, v in data.items() if re.match(r"^\d{4}-\d{2}-\d{2}$", k) and isinstance(v, dict)}
+
+
+# How many days a provider's published limit covers. A weekly cap is not
+# visible in one day's bucket, so the gauge must sum the whole window: NeoOS
+# answers 429 for the week while the day view still shows 10 of 40.
+PERIOD_DAYS = {"daily": 1, "일간": 1, "weekly": 7, "주간": 7, "monthly": 30, "월간": 30}
+
+
+def window_requests(data, provider, days):
+    """One provider's requests summed over the last `days` days, today included."""
+    total = 0
+    today = datetime.now().date()
+    for offset in range(max(1, days)):
+        key = (today - timedelta(days=offset)).strftime("%Y-%m-%d")
+        day = data.get(key)
+        if not isinstance(day, dict):
+            continue
+        by_provider = day.get("by_provider")
+        if not isinstance(by_provider, dict):
+            continue
+        bucket = by_provider.get(provider)
+        if isinstance(bucket, dict):
+            total += _num(bucket.get("requests"))
+    return total
 
 
 def record_usage(provider, model, ok, usage=None, prompt_chars=0, answer_chars=0):
@@ -757,8 +823,13 @@ def render_limits(config):
         print(f"  한도     {paint('숫자 미공개 — 제공자 콘솔(AI Studio)에서 확인하세요', DIM)}")
     elif limit > 0:
         period = info.get("limit_period", "일간")
-        print(f"  한도     {requests:,} / {limit:,}회  (참고용 소프트 한도 · {period})")
-        print(f"  게이지   {_gauge(requests, limit)}")
+        period_days = PERIOD_DAYS.get(str(period).strip(), 1)
+        used = requests if period_days <= 1 else window_requests(data, provider, period_days)
+        print(f"  한도     {used:,} / {limit:,}회  (참고용 소프트 한도 · {period})")
+        print(f"  게이지   {_gauge(used, limit)}")
+        if period_days > 1:
+            scope = "이번 주" if period_days == 7 else "이번 달"
+            print(f"  {paint(f'{scope} 누적 {used:,}회 (오늘 {requests:,}회)', DIM)}")
     else:
         print(f"  한도     {paint('제한 없음 (유료/사용량 과금)', DIM)}")
 
@@ -929,6 +1000,10 @@ def http_error_message(e, provider, model, endpoint):
             hint += f" ({', '.join(meta)})"
     elif e.code == 400 and ("model" in (detail or "").lower()):
         hint = f"모델 이름을 확인하세요 (모델: {model})"
+    elif 300 <= e.code < 400:
+        # No usable Location, or a redirect loop: the endpoint moves the
+        # request somewhere we cannot follow, and the status alone says nothing.
+        hint = "엔드포인트가 리다이렉트를 반복하거나 Location 이 없습니다 — 엔드포인트 URL을 확인하세요"
     elif e.code >= 500:
         hint = "제공자 서버 오류입니다 — 잠시 뒤 다시 시도하세요"
     else:
@@ -1158,6 +1233,12 @@ def _network_chat(messages, config):
     except (ConnectionResetError, BrokenPipeError) as e:
         record_usage(provider, model, ok=False, prompt_chars=prompt_chars)
         raise AskError(f"연결이 끊겼습니다: {one_line(e)}")
+    except ValueError as e:
+        # urljoin raises Invalid IPv6 URL (and friends) for a redirect target
+        # or an endpoint urllib cannot parse; "Invalid IPv6 URL" alone gave no
+        # clue which address was at fault.
+        record_usage(provider, model, ok=False, prompt_chars=prompt_chars)
+        raise AskError(f"요청을 보낼 수 없습니다: {one_line(e)} — {redact_url(endpoint)} 주소를 확인하세요.")
     except KeyboardInterrupt:
         raise AskError("요청을 취소했습니다.", code=130)
     except Exception as e:
@@ -1374,6 +1455,22 @@ ROOT_TARGETS = frozenset({
     "/proc", "/proc/*", "/sys", "/sys/*",
 })
 
+# Every path under these belongs to the system rather than to a project
+# folder, so deleting, chmod-ing or truncating there is never a routine
+# cleanup — not even one file deep (/etc/passwd, /usr/local/lib/...). /home is
+# deliberately absent, so a project folder under a home directory stays an
+# ordinary cleanup and is not stopped.
+SYSTEM_ROOTS = ("/usr", "/etc", "/var", "/bin", "/sbin", "/boot", "/lib",
+                "/lib64", "/opt", "/root", "/dev", "/proc", "/sys")
+
+
+def _is_system_target(target):
+    """A system root itself, or anything inside one."""
+    if target in ROOT_TARGETS:
+        return True
+    return any(target.startswith(root + "/") for root in SYSTEM_ROOTS)
+
+
 # Commands that destroy data depending on their arguments are found by name
 # inside each segment, so a wrapper in front of them (sudo, env, xargs) does
 # not hide them; see _segment_danger().
@@ -1486,22 +1583,22 @@ def _segment_danger(tokens, cwd_at_root):
         elif tool == "chmod":
             flags, rest = _split_flags(args)
             targets = [_norm_target(item) for item in rest]
-            if _is_recursive(flags) and any(item in ROOT_TARGETS for item in targets):
+            if _is_recursive(flags) and any(_is_system_target(item) for item in targets):
                 return "루트 권한 전체 개방 (chmod -R)"
         elif tool == "chown":
             flags, rest = _split_flags(args)
             targets = [_norm_target(item) for item in rest]
-            if _is_recursive(flags) and any(item in ROOT_TARGETS for item in targets):
+            if _is_recursive(flags) and any(_is_system_target(item) for item in targets):
                 return "루트 소유자 변경 (chown -R)"
         elif tool == "truncate":
             flags, rest = _split_flags(args)
-            if any(_norm_target(item) in ROOT_TARGETS for item in rest):
+            if any(_is_system_target(_norm_target(item)) for item in rest):
                 return "루트 파일 비우기 (truncate)"
         elif tool in ("rm", "rmdir"):
             flags, rest = _split_flags(args)
             targets = [_norm_target(item) for item in rest]
-            if any(item in ROOT_TARGETS for item in targets):
-                return "루트·홈 전체 삭제"
+            if any(_is_system_target(item) for item in targets):
+                return "루트·시스템 경로 삭제"
             # `*` deletes everything in the current folder; with a recursive
             # delete, or after a `cd /`, that is the filesystem itself.
             if any(item in ("*", "./*") for item in targets):
@@ -1542,6 +1639,26 @@ def dangerous_command_reason(cmd):
         if reason:
             return reason
     return None
+
+
+def command_shell():
+    """The shell a proposed command runs in: $SHELL, else the login shell, else bash.
+
+    $SHELL is empty in cron jobs, containers and some Termux launch paths, and
+    the old fallback was /bin/sh — which rejects the zsh/fish syntax the
+    command was written for and does not even exist on Termux.
+    """
+    candidates = [_clean_str(os.environ.get("SHELL"))]
+    try:
+        import pwd  # absent on Windows
+        candidates.append(_clean_str(pwd.getpwuid(os.getuid()).pw_shell))
+    except (ImportError, KeyError, OSError, AttributeError):
+        pass
+    candidates.append(shutil.which("bash") or "")
+    for path in candidates:
+        if path and os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return ""
 
 
 def single_shot(query, config, args):
@@ -1631,8 +1748,8 @@ def single_shot(query, config, args):
         # for that shell, and /bin/sh would reject zsh/fish syntax (and does
         # not even exist on Termux).
         run_kwargs = {"shell": True, "env": sanitized_command_env()}
-        shell_path = os.environ.get("SHELL", "")
-        if shell_path and os.path.isfile(shell_path) and os.access(shell_path, os.X_OK):
+        shell_path = command_shell()
+        if shell_path:
             run_kwargs["executable"] = shell_path
         returncode = subprocess.run(cmd, **run_kwargs).returncode
         # A signal kill comes back negative; shells report it as 128 + signal.
@@ -1661,14 +1778,17 @@ def new_session(config):
 
 
 def save_session(session):
+    """Persist the session; True when it is on disk (nothing to save is not a failure)."""
     if not session.get("messages"):
-        return
+        return True
     if len(session["messages"]) > 200:
         session["messages"] = session["messages"][-200:]
     session["updated"] = datetime.now().isoformat(timespec="seconds")
     path = os.path.join(SESSION_DIR, f"{session['id']}.json")
-    if atomic_write_json(path, session, private=True):
-        prune_sessions()
+    if not atomic_write_json(path, session, private=True):
+        return False  # atomic_write_json already warned with the reason
+    prune_sessions()
+    return True
 
 
 def prune_sessions():
@@ -1772,7 +1892,7 @@ def switch_model(config, arg):
     arg = arg.strip()
     if not arg:
         print()
-        print(f"  현재: {paint(config.get('provider', ''), CYAN, BOLD)} / {config.get('model', '')}")
+        print(f"  현재: {paint(config.get('provider', ''), CYAN, BOLD)} / {config.get('model', '') or '(서버가 고름)'}")
         print(f"  {paint('제공자 기본값', DIM)}")
         for name, info in PROVIDERS.items():
             if name == "custom":
@@ -1803,17 +1923,30 @@ def switch_model(config, arg):
             # overwriting it with the provider just visited.
             config["custom_endpoint"] = config.get("endpoint", "")
             config["custom_model"] = config.get("model", "")
+        custom_endpoint = ""
+        if name == "custom":
+            # Only a saved custom endpoint is restored. Borrowing another
+            # provider's endpoint would silently save it as the custom one,
+            # and switching with no endpoint at all saved "" — after which
+            # every later run failed with "엔드포인트가 비어 있습니다".
+            custom_endpoint = _clean_str(config.get("custom_endpoint"))
+            if not custom_endpoint and config.get("provider") == "custom":
+                custom_endpoint = _clean_str(config.get("endpoint"))
+            if not custom_endpoint:
+                raise AskError(
+                    "사용자 지정 엔드포인트가 아직 없습니다 — `ask --config` 에서 "
+                    "9번(사용자 지정)을 골라 URL을 저장한 뒤 전환하세요."
+                )
         config["provider"] = name
         if name == "custom":
             config["model"] = config.get("custom_model") or info["default_model"]
-            # Only a saved custom endpoint is restored. Borrowing the current
-            # provider's endpoint would silently save it as the custom one.
-            config["endpoint"] = config.get("custom_endpoint") or ""
+            config["endpoint"] = custom_endpoint
+            config["custom_endpoint"] = custom_endpoint
         else:
             config["model"] = info["default_model"]
             config["endpoint"] = info["endpoint"]
         config["api_key"] = config.get("keys", {}).get(name, "") or _clean_str(os.environ.get(info["env_key"])) or (_clean_str(os.environ.get("ASK_API_KEY")) if name == DEFAULT_CONFIG["provider"] else "")
-        print(f"  {paint('✓ 제공자 전환:', GREEN)} {name} / {config['model']}")
+        print(f"  {paint('✓ 제공자 전환:', GREEN)} {name} / {config['model'] or '(서버가 고름)'}")
     else:
         if any(ch.isspace() for ch in arg):
             raise AskError("모델 이름에 공백이 들어갈 수 없습니다.")
@@ -1824,12 +1957,50 @@ def switch_model(config, arg):
     return config
 
 
+def normalize_history(messages):
+    """History shaped for providers that require alternating roles.
+
+    Anthropic's and Gemini's OpenAI-compatible endpoints reject two `user`
+    messages in a row. A turn that failed keeps its question without an
+    answer, and slicing MAX_HISTORY can leave an assistant reply first, so
+    neighbours with the same role are merged and a leading assistant reply
+    is dropped.
+    """
+    cleaned = []
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role")
+        content = message.get("content")
+        if role not in ("user", "assistant") or not isinstance(content, str) or not content.strip():
+            continue
+        if cleaned and cleaned[-1]["role"] == role:
+            cleaned[-1]["content"] += "\n\n" + content
+        else:
+            cleaned.append({"role": role, "content": content})
+    while cleaned and cleaned[0]["role"] == "assistant":
+        cleaned.pop(0)
+    return cleaned
+
+
 def chat_turn(session, config, text):
-    """One user turn: send, print, persist. Errors stay inside the chat."""
+    """One user turn: send, print, persist. Errors stay inside the chat.
+
+    Returns whether the session is on disk after the turn (True also when
+    there was nothing to save), so the caller can report a failed save
+    honestly instead of printing a path to a file that does not exist.
+    """
     env_info = detect_env()
     system = {"role": "system", "content": CHAT_SYSTEM_PROMPT.format(**env_info)}
-    history = [m for m in session["messages"] if isinstance(m, dict) and m.get("role") in ("user", "assistant") and isinstance(m.get("content"), str)]
-    messages = [system] + history[-MAX_HISTORY:] + [{"role": "user", "content": text}]
+    history = normalize_history(session["messages"][-MAX_HISTORY:])
+    if history and history[-1]["role"] == "user":
+        # The previous turn failed and left its question unanswered. Fold this
+        # message into it: OpenAI tolerates two user messages in a row, but
+        # Claude's and Gemini's OpenAI-compatible endpoints reject them.
+        history[-1] = {"role": "user", "content": history[-1]["content"] + "\n\n" + text}
+        messages = [system] + history
+    else:
+        messages = [system] + history + [{"role": "user", "content": text}]
 
     if sys.stdout.isatty():
         sys.stdout.write(paint("⚡ 생각 중...", DIM) + "\r")
@@ -1841,7 +2012,7 @@ def chat_turn(session, config, text):
         print(paint("✖ " + str(e), RED))
         if e.code == 130:
             print(paint("  (세션은 그대로 이어집니다)", DIM))
-            return
+            return True
         # The request failed, but dropping the question erased the turn from
         # the saved session, so the next message lost the context the user
         # had just typed. Keep it; only the answer is missing. (A cancelled
@@ -1849,8 +2020,7 @@ def chat_turn(session, config, text):
         session["messages"].append({"role": "user", "content": text})
         session["provider"] = config.get("provider", "")
         session["model"] = config.get("model", "")
-        save_session(session)
-        return
+        return save_session(session)
     finally:
         clear_line()
 
@@ -1862,7 +2032,7 @@ def chat_turn(session, config, text):
     session["messages"].append({"role": "assistant", "content": safe})
     session["provider"] = config.get("provider", "")
     session["model"] = config.get("model", "")
-    save_session(session)
+    saved = save_session(session)
 
     print()
     print(safe)
@@ -1874,6 +2044,7 @@ def chat_turn(session, config, text):
         if total:
             print(paint(f"  · {total:,} tokens", DIM))
     print()
+    return saved
 
 
 def read_chat_line():
@@ -1889,6 +2060,8 @@ def read_chat_line():
 
 def chat_loop(config, initial=None):
     session = new_session(config)
+    saved_messages = 0  # messages of the current session already on disk
+    save_failed = False  # the last save already warned; do not repeat it at exit
     key_missing = config.get("provider") not in KEYLESS_PROVIDERS and not config.get("api_key")
 
     print()
@@ -1935,6 +2108,8 @@ def chat_loop(config, initial=None):
             elif head == "/new":
                 save_session(session)
                 session = new_session(config)
+                saved_messages = 0
+                save_failed = False
                 print(paint(f"✓ 새 세션 시작: {session['id']}", GREEN))
             elif head == "/history":
                 show_history()
@@ -1952,15 +2127,23 @@ def chat_loop(config, initial=None):
             continue
 
         try:
-            chat_turn(session, config, line)
+            if chat_turn(session, config, line):
+                saved_messages = len(session["messages"])
+                save_failed = False
+            else:
+                save_failed = True
         except KeyboardInterrupt:
             print()
             print(paint("  요청을 취소했습니다.", YELLOW))
 
     had_messages = bool(session.get("messages"))
-    save_session(session)
-    if had_messages:
-        print(paint(f"  세션 저장: {os.path.join(SESSION_DIR, session['id'] + '.json')}", DIM))
+    if had_messages and saved_messages != len(session["messages"]) and not save_failed:
+        # A session whose turn was never saved (no path reaches this in normal
+        # use) still gets one attempt; a failed save already warned.
+        save_session(session)
+    path = os.path.join(SESSION_DIR, session["id"] + ".json")
+    if had_messages and os.path.exists(path):
+        print(paint(f"  세션 저장: {path}", DIM))
     return 0
 
 
@@ -2014,8 +2197,13 @@ def run_config_wizard():
     choice = prompt_input(paint("선택 [1-11] (기본: 1): ", BOLD), "1")
     provider_map = {"1": "groq", "2": "gemini", "3": "openai", "4": "claude", "5": "deepseek", "6": "ollama", "7": "neo-1", "8": "neo-1-plus", "9": "custom", "10": "neoos", "11": "openrouter"}
     if choice not in provider_map:
-        warn(f"알 수 없는 선택 '{one_line(choice, 20)}' — 기본값 1번(Groq)으로 진행합니다.")
-    provider = provider_map.get(choice, "groq")
+        # Guessing Groq here used to rewrite provider, model and endpoint of a
+        # working config on a typo ("12", "abc"); stop before touching it.
+        raise AskError(
+            f"1-11 사이 번호를 입력하세요 (받은 값: '{one_line(choice, 20)}') — 설정은 바꾸지 않았습니다.",
+            code=2,
+        )
+    provider = provider_map[choice]
     info = PROVIDERS[provider]
 
     config = load_config()

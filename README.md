@@ -4,7 +4,7 @@
 > 터미널에서 한국어로 묻고, 바로 실행하는 가장 가벼운 AI 도구.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version: 1.3.7](https://img.shields.io/badge/version-1.3.7-blue.svg)](#)
+[![Version: 1.3.9](https://img.shields.io/badge/version-1.3.9-blue.svg)](#)
 [![Python 3.7+](https://img.shields.io/badge/python-3.7+-brightgreen.svg)](https://www.python.org/)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-success.svg)](#)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Termux%20%7C%20macOS%20%7C%20WSL-orange.svg)](#)
@@ -143,7 +143,7 @@ export ASK_HOME="$HOME/.config/ask" # 설정 폴더를 옮길 때 (기본값 그
 
 ---
 
-## 🧠 2026 기본 모델 (2026-12-04 확인)
+## 🧠 2026 기본 모델 (2026-12-11 확인)
 
 | 제공자 | 기본 모델 | 무료 | 메모 |
 | --- | --- | --- | --- |
@@ -158,12 +158,15 @@ export ASK_HOME="$HOME/.config/ask" # 설정 폴더를 옮길 때 (기본값 그
 | `neoos` | 서버가 고름 | 무료 (주간 40회) | 내 서버 `POST /api/chat`. 토큰 없이 익명(10분 30회), `NEOOS_TOKEN`을 넣으면 주간 40회 |
 | `openrouter` | `google/gemma-4-31b-it:free` | 무료 모델 하루 50회 | `OPENROUTER_API_KEY` 필요 |
 
-**폐기된 모델은 자동으로 바뀝니다.** v1.1.1 이하 설정에 남아 있던 값은 첫 실행 때 새 기본값으로 갱신되고 한 줄로 알려줍니다.
+**폐기된 모델은 자동으로 바뀝니다.** v1.1.1 이하 설정에 남아 있던 값은 첫 실행 때 새 기본값으로 갱신되고 한 줄로 알려줍니다. 날짜가 붙은 스냅샷(`gpt-5-2025-08-07` 등)도 원래 모델과 같이 이전합니다.
 
 | 폐기된 모델 | 상태 | 대체 |
 | --- | --- | --- |
-| `gpt-5` | 2026-12-11 종료 예정 | `gpt-6.2-sol` |
-| `gpt-5-mini` | 2026-12-11 종료 예정 | `gpt-6.1-terra` |
+| `gpt-5`, `gpt-5-pro` | 2026-12-11 종료 | `gpt-6.2-sol` |
+| `gpt-5-mini` | 2026-12-11 종료 | `gpt-6.1-terra` |
+| `gpt-5-nano` | 2026-12-11 종료 | `gpt-6-luna` |
+| `o3`, `o3-pro` | 2026-12-11 종료 | `gpt-6.2-sol` |
+| `o3-mini`, `o1`, `o1-mini`, `o4-mini` | 구세대 o-시리즈 | `gpt-6-luna` / `gpt-6.2-sol` |
 | `gpt-4o`, `gpt-4o-mini`, `gpt-4.1`, `gpt-4.1-mini` | 2027-01-14 종료 예정 | `gpt-6-luna` |
 | `gemini-2.5-pro` | 2026-12-01부터 3.8-flash로 라우팅 | `gemini-3.8-flash` |
 | `gemini-2.5-flash` | 2026-12-01부터 3.5-flash-lite로 라우팅 | `gemini-3.5-flash-lite` |
@@ -252,6 +255,41 @@ ask --config          # 10번 NeoOS 또는 11번 OpenRouter
 ---
 
 ## 🆕 변경 내역
+
+### v1.3.9 — 버그 수정 (2026-12-11)
+**사용량·한도**
+- 주간 한도 제공자(NeoOS)의 게이지가 하루치만 세던 문제 수정 — 이제 최근 7일 누적과 비교하고 `이번 주 누적 50회 (오늘 10회)`를 함께 표시합니다. 주간 한도를 다 채우고 429가 나는데 게이지가 0/40으로 보이던 문제
+
+**모델 전환·설정**
+- `/model custom`에 저장된 엔드포인트가 없으면 빈 엔드포인트를 저장해 이후 모든 실행이 실패하던 문제 수정 — 이제 전환을 거부하고 `ask --config` 9번으로 안내합니다
+- NeoOS처럼 모델을 고르지 않는 제공자의 `neoos / ` 빈 표시를 `(서버가 고름)`으로 수정
+- 2026-12-11 종료된 `o3`·`o3-pro`·`gpt-5-pro`와 날짜 스냅샷 이름의 자동 이전 추가
+- 설정 마법사에서 잘못된 번호(`12`)를 넣으면 Groq 설정으로 통째로 덮어쓰던 문제 수정 — 이제 `1-11 사이 번호를 입력하세요`로 멈추고 설정을 건드리지 않습니다
+
+**채팅**
+- 실패한 턴 뒤에 이어 물을 때 `user` 메시지가 두 개 연속으로 전송되던 문제 수정 (Claude·Gemini 호환 엔드포인트는 역할 교대가 필요) — 답 없는 질문은 다음 메시지와 합쳐 보냅니다
+- 세션 저장이 실패해도 `세션 저장: …`을 출력하던 문제 수정 — 실제 파일이 있을 때만 보여 주고 경고도 한 번만
+
+**명령 실행·가드**
+- `$SHELL`이 비어 있는 환경에서 `/bin/sh`로 실행되던 문제 수정 — `$SHELL` → 로그인 셸 → `bash`
+- 위험 명령 가드가 시스템 디렉터리 안쪽 경로(`/etc/passwd`, `/usr/local/…`, `/var/…`)를 놓치던 문제 수정 (홈 아래 프로젝트 폴더는 그대로 통과)
+- `Location` 없는 리다이렉트·반복 리다이렉트·잘못된 리다이렉트 주소의 오류 메시지 개선
+
+**문서**
+- README 배지·변경 내역이 v1.3.7에 멈춰 있던 것을 고치고 v1.3.8·v1.3.9 내역을 채웠습니다
+
+> **다음 업데이트 예고:** 다음 큰 업데이트에 **대형 기능**이 예정되어 있습니다. 1.3.9는 동작·인터페이스를 바꾸지 않는 버그 수정 릴리스입니다.
+
+### v1.3.8 — 버그·보안 수정 21건 (2026-12-08)
+**가드**
+- `rm -rf ~/`·`$HOME/`·`//`, 분리 플래그(`-r -f`), 긴 옵션(`--recursive --force`) 우회 차단, `chmod 777 -R /`·`0777`·`a+rwx` 표기 차단, `mke2fs` 추가, 포크 폭탄 일반화
+- 오탐 제거: `dd of=/dev/null` 같은 스크래치 장치는 통과, macOS `/dev/disk*` 쓰기는 차단
+
+**보안**
+- 파싱 불가 URL의 `user:비밀번호@` 마스킹, `PGPASSWORD`·`MYSQL_PWD`·`*_PASS` 환경변수 제거, 서버 오류 본문의 제어문자 제거
+
+**동작**
+- 토큰 사용량 float 처리, Ollama 로컬 주소 오탐 힌트, LAN 엔드포인트 180초 타임아웃, 채팅 첫 입력이 `/help` 같은 명령이면 API로 보내지 않음, 탭 구분 명령 인식, 손상 세션이 목록 슬롯을 먹던 문제 등 세션·설정 5건, README 메뉴 번호 2곳
 
 ### v1.3.7 — 버그·보안 수정 (감사 High 3건 + NeoOS 연동)
 **High**
@@ -394,19 +432,21 @@ ask --config          # 10번 NeoOS 또는 11번 OpenRouter
 ```bash
 python3 -m py_compile ask.py                 # 구문
 bash -n install.sh                           # 설치 스크립트
-python3 -m unittest discover -s tests -v     # 24개 회귀 테스트
-python3 ask.py --version                     # 1.3.7
+python3 -m unittest discover -s tests -v     # 41개 회귀 테스트
+python3 ask.py --version                     # 1.3.9
 python3 ask.py --limits                      # 게이지
 ask chat  <<< $'/limits\n/new\n/help\n/exit\n'
 ```
 
-`tests/mock_server.py`가 모의 OpenAI 호환/NeoOS 서버이고, `tests/test_ask_cli.py`가 그 서버로 실제 서브프로세스를 돌려 확인합니다. 24개 전부 통과합니다:
+`tests/mock_server.py`가 모의 OpenAI 호환/NeoOS 서버이고, `tests/test_ask_cli.py`가 그 서버로 실제 서브프로세스를 돌려 확인합니다. 41개 전부 통과합니다:
 
 - 리다이렉트 301/302/303/307/308에서 `POST` 본문·헤더 유지, 다른 포트로 가면 `Authorization` 제거
-- 위험 명령 24건 감지(우회 변형 포함), 정상 정리 9건 미감지
-- 게이트웨이 오류의 한국어 안내·업스트림 상태, 429의 리셋 시각
-- NeoOS `{"reply"}` 응답과 `{mode, messages}` 요청
-- 채팅 답변 ANSI 제거, 실패 턴의 세션 보존, 모델 자동 이전, `awk` 없는 설치
+- 위험 명령 30건 감지(우회 변형·시스템 경로 안쪽 포함), 정상 정리 13건 미감지
+- 게이트웨이 오류의 한국어 안내·업스트림 상태, 429의 리셋 시각, `Location` 없는 3xx 안내
+- NeoOS `{"reply"}` 응답과 `{mode, messages}` 요청, 주간 한도 게이지(7일 누적)
+- 채팅 답변 ANSI 제거, 실패 턴의 세션 보존과 역할 교대(user/assistant), 세션 저장 실패 보고
+- `/model custom` 거부와 저장된 커스텀 엔드포인트 복원, 마법사 오입력 시 설정 보존
+- 날짜 스냅샷 포함 모델 자동 이전, `$SHELL` 없는 환경의 셸 선택, `awk` 없는 설치, 체크섬·문서 버전 일치
 
 ---
 

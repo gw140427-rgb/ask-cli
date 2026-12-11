@@ -7,13 +7,18 @@ key, no network, no real shell command is executed.
     python3 -m unittest discover -s tests -v
     python3 tests/test_ask_cli.py            # same thing
 
-The suites cover the v1.3.7 sweep: redirects that must keep the POST body,
+The suites cover the v1.3.7 sweep (redirects that must keep the POST body,
 the dangerous-command guard, gateway error bodies, the NeoOS provider, ANSI
-filtering, model migrations and the installer's awk-free checksum step.
+filtering, model migrations and the installer's awk-free checksum step), and
+the v1.3.9 sweep: the weekly-limit gauge, /model custom without an endpoint,
+the wizard's bad menu pick, chat history roles after a failed turn, system
+paths in the command guard, dated model snapshots and release integrity.
 """
 from __future__ import annotations
 
+import hashlib
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -21,6 +26,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
+from datetime import datetime, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -76,6 +83,13 @@ class GuardTests(unittest.TestCase):
         "cd /usr; rm -rf *",
         "rm -rf /var/",
         "shred -u /dev/sdb",
+        # inside a system root, not only the root itself (v1.3.9)
+        "rm -rf /etc/passwd",
+        "rm -rf /usr/local/lib/node_modules",
+        "rmdir /etc/nginx",
+        "truncate -s 0 /var/log/syslog",
+        "chmod -R 777 /var/www",
+        "chown -R nobody /usr/local",
     )
 
     SAFE = (
@@ -88,6 +102,11 @@ class GuardTests(unittest.TestCase):
         "grep -rn 'rm -rf' .",
         "dd if=input.img of=/home/user/out.img",
         "echo hello",
+        # a project folder in a home directory stays a normal cleanup (v1.3.9)
+        "rm -rf /home/user/project",
+        "rm -rf /home/user/site/*",
+        "chmod -R 755 /home/user/site",
+        "truncate -s 0 ./notes.txt",
     )
 
     def test_dangerous_commands_are_always_flagged(self):
@@ -120,10 +139,69 @@ class GuardTests(unittest.TestCase):
             ("gemini", "gemini-2.5-pro"): "gemini-3.8-flash",
             ("gemini", "gemini-2.5-flash"): "gemini-3.5-flash-lite",
             ("gemini", "gemini-4-argon"): "gemini-4-carbon",
+            ("openai", "o3"): "gpt-6.2-sol",
+            ("openai", "o3-pro"): "gpt-6.2-sol",
+            ("openai", "gpt-5-pro"): "gpt-6.2-sol",
         }
         for key, replacement in expected.items():
             with self.subTest(model=key):
                 self.assertEqual(askcli.OLD_MODELS.get(key), replacement)
+
+    def test_dated_snapshots_follow_their_base_model(self):
+        # A saved snapshot name retires with the model it snapshots.
+        self.assertEqual(askcli.replaced_model("openai", "gpt-5-2025-08-07"), "gpt-6.2-sol")
+        self.assertEqual(askcli.replaced_model("openai", "gpt-4o-2024-08-06"), "gpt-6-luna")
+        self.assertEqual(askcli.replaced_model("openai", "gpt-6.2-sol"), "")
+
+    def test_command_shell_falls_back_to_a_real_shell(self):
+        original = os.environ.pop("SHELL", None)
+        try:
+            shell = askcli.command_shell()
+        finally:
+            if original is not None:
+                os.environ["SHELL"] = original
+        if shutil.which("bash"):
+            # /bin/sh is dash and rejects the zsh/fish syntax the model wrote.
+            self.assertNotEqual(shell, "/bin/sh")
+        if shell:
+            self.assertTrue(os.access(shell, os.X_OK))
+
+    def test_command_shell_respects_shell_env(self):
+        if not os.path.isfile("/bin/sh"):
+            self.skipTest("/bin/sh not present (Termux)")
+        original = os.environ.get("SHELL")
+        os.environ["SHELL"] = "/bin/sh"
+        try:
+            self.assertEqual(askcli.command_shell(), "/bin/sh")
+        finally:
+            if original is None:
+                os.environ.pop("SHELL", None)
+            else:
+                os.environ["SHELL"] = original
+
+    def test_history_roles_alternate(self):
+        history = askcli.normalize_history([
+            {"role": "user", "content": "q1"},
+            {"role": "assistant", "content": "a1"},
+            {"role": "user", "content": "failed"},
+            {"role": "user", "content": "q2"},
+        ])
+        self.assertEqual([m["role"] for m in history], ["user", "assistant", "user"])
+        self.assertIn("failed", history[-1]["content"])
+        self.assertIn("q2", history[-1]["content"])
+
+    def test_history_drops_a_leading_assistant_reply(self):
+        history = askcli.normalize_history([
+            {"role": "assistant", "content": "old answer"},
+            {"role": "user", "content": "q"},
+        ])
+        self.assertEqual([m["role"] for m in history], ["user"])
+
+    def test_redirect_without_location_explains_itself(self):
+        error = urllib.error.HTTPError("https://x/v1/chat", 302, "Found", {}, io.BytesIO(b""))
+        message = askcli.http_error_message(error, "custom", "m", "https://x/v1/chat")
+        self.assertIn("리다이렉트", message)
+        self.assertIn("Location", message)
 
     def test_provider_timeouts(self):
         self.assertEqual(askcli.provider_timeout({"provider": "openai"}), 30)
@@ -220,11 +298,11 @@ class ServerCase(unittest.TestCase):
         (Path(self.home) / "config.json").write_text(json.dumps(data), encoding="utf-8")
         return data
 
-    def run_ask(self, *args, stdin=""):
+    def run_ask(self, *args, stdin="", drop=()):
         env = {k: v for k, v in os.environ.items() if not k.endswith(("_API_KEY", "_TOKEN"))}
         env["ASK_HOME"] = self.home
         env["NO_COLOR"] = "1"
-        for name in ("ASK_API_KEY", "GROQ_API_KEY", "NEOOS_TOKEN"):
+        for name in ("ASK_API_KEY", "GROQ_API_KEY", "NEOOS_TOKEN", *drop):
             env.pop(name, None)
         return subprocess.run(
             [sys.executable, str(ROOT / "ask.py"), *args],
@@ -358,6 +436,116 @@ class CommandExecutionTests(ServerCase):
         self.assertIn("위험할 수 있는 명령입니다", result.stdout)
         self.assertIn("실행을 건너뛰었습니다", result.stdout)
         self.assertNotIn("실행 중:", result.stdout)
+
+
+class LimitsAndSwitchTests(ServerCase):
+    """v1.3.9: the weekly gauge and the /model paths that saved broken config."""
+
+    def test_weekly_limit_gauge_counts_the_whole_week(self):
+        self.write_config(provider="neoos", model="", key=None,
+                          endpoint=self.endpoint("/api/chat"), daily_limit=40)
+        bucket = {"total": {"requests": 10},
+                  "by_provider": {"neoos": {"requests": 10, "ok": 10}}}
+        today = datetime.now().date()
+        usage = {(today - timedelta(days=offset)).strftime("%Y-%m-%d"): bucket
+                 for offset in range(5)}
+        (Path(self.home) / "usage.json").write_text(json.dumps(usage), encoding="utf-8")
+        result = self.run_ask("--limits")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("50 / 40회", result.stdout)
+        self.assertIn("이번 주 누적 50회", result.stdout)
+        self.assertIn("100.0%", result.stdout)
+
+    def test_model_custom_without_saved_endpoint_is_refused(self):
+        self.write_config(provider="groq", model="m", key="g-key",
+                          endpoint="https://api.groq.com/openai/v1/chat/completions")
+        result = self.run_ask("-c", stdin="/model custom\n/exit\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("사용자 지정 엔드포인트가 아직 없습니다", result.stdout)
+        saved = json.loads((Path(self.home) / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["provider"], "groq")
+        self.assertEqual(saved["endpoint"], "https://api.groq.com/openai/v1/chat/completions")
+
+    def test_model_custom_restores_a_saved_endpoint(self):
+        self.write_config(provider="groq", model="m", key="g-key",
+                          custom_endpoint=self.endpoint(), custom_model="local-model")
+        result = self.run_ask("-c", stdin="/model custom\n/exit\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("제공자 전환: custom / local-model", result.stdout)
+        saved = json.loads((Path(self.home) / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["provider"], "custom")
+        self.assertEqual(saved["endpoint"], self.endpoint())
+
+    def test_wizard_bad_choice_changes_nothing(self):
+        original = self.write_config(provider="custom", model="my-model", key="secret",
+                                     endpoint=self.endpoint())
+        result = self.run_ask("--config", stdin="12\n")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("1-11 사이 번호", result.stderr)
+        saved = json.loads((Path(self.home) / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["provider"], original["provider"])
+        self.assertEqual(saved["model"], original["model"])
+        self.assertEqual(saved["endpoint"], original["endpoint"])
+
+
+class ChatHistoryTests(ServerCase):
+    """v1.3.9: roles on the wire, and an honest session-save report."""
+
+    def test_failed_turn_does_not_send_two_user_messages(self):
+        self.write_config()
+        result = self.run_ask("-c", stdin="MODE:401\nhello again\n/exit\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        posts = self.posts()
+        self.assertEqual(len(posts), 2)
+        messages = posts[1]["payload"]["messages"]
+        self.assertEqual([m["role"] for m in messages], ["system", "user"])
+        self.assertIn("MODE:401", messages[-1]["content"])
+        self.assertIn("hello again", messages[-1]["content"])
+
+    def test_successful_turns_keep_alternating_roles(self):
+        self.write_config()
+        self.run_ask("-c", stdin="one\ntwo\n/exit\n")
+        posts = self.posts()
+        self.assertEqual([m["role"] for m in posts[1]["payload"]["messages"]],
+                         ["system", "user", "assistant", "user"])
+
+    def test_blocked_session_dir_is_not_reported_as_saved(self):
+        self.write_config()
+        (Path(self.home) / "sessions").write_text("not a folder", encoding="utf-8")
+        result = self.run_ask("-c", stdin="hi\n/exit\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("세션 저장:", result.stdout)
+        self.assertEqual(result.stderr.count("저장 실패"), 1)
+
+
+class ShellFallbackTests(ServerCase):
+
+    def test_command_runs_in_the_login_shell_when_shell_is_unset(self):
+        if not shutil.which("bash"):
+            self.skipTest("bash not installed")
+        self.write_config()
+        result = self.run_ask("MODE:SHELL", "-y", drop=("SHELL",))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("shell=", result.stdout)
+        self.assertNotIn("shell=/bin/sh", result.stdout)
+
+
+class ReleaseIntegrityTests(unittest.TestCase):
+    """The release files must agree with the code that ships."""
+
+    def test_version_is_this_release(self):
+        self.assertEqual(askcli.VERSION, "1.3.9")
+
+    def test_published_checksum_matches_ask_py(self):
+        digest = hashlib.sha256((ROOT / "ask.py").read_bytes()).hexdigest()
+        published = (ROOT / "ask.py.sha256").read_text(encoding="utf-8").split()[0]
+        self.assertEqual(digest, published, "install.sh refuses a mismatched ask.py")
+
+    def test_docs_carry_this_version(self):
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertIn(f"version-{askcli.VERSION}", readme)
+        self.assertIn(f"[{askcli.VERSION}]", changelog)
 
 
 class InstallTests(unittest.TestCase):
