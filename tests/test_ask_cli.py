@@ -9,13 +9,16 @@ key, no network, no real shell command is executed.
 
 The suites cover the v1.3.7 sweep (redirects that must keep the POST body,
 the dangerous-command guard, gateway error bodies, the NeoOS provider, ANSI
-filtering, model migrations and the installer's awk-free checksum step), and
-the v1.3.9 sweep: the weekly-limit gauge, /model custom without an endpoint,
-the wizard's bad menu pick, chat history roles after a failed turn, system
-paths in the command guard, dated model snapshots and release integrity.
+filtering, model migrations and the installer's awk-free checksum step), the
+v1.3.9 sweep (the weekly-limit gauge, /model custom without an endpoint, the
+wizard's bad menu pick, chat history roles after a failed turn, system paths
+in the command guard, dated model snapshots and release integrity), and the
+v1.4.0 sweep: the web_search/fetch_url tool loop, the private-address fetch
+guard, page text extraction, and the key-free Christmas egg.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib.util
 import io
@@ -530,11 +533,182 @@ class ShellFallbackTests(ServerCase):
         self.assertNotIn("shell=/bin/sh", result.stdout)
 
 
+class WebToolUnitTests(unittest.TestCase):
+    """v1.4.0 pieces that need no server: protocol, guard, extraction, dates."""
+
+    def test_tool_call_shapes(self):
+        self.assertEqual(
+            askcli.parse_tool_call('{"tool": "web_search", "args": {"query": "x"}}'),
+            {"tool": "web_search", "args": {"query": "x"}},
+        )
+        fenced = '```json\n{"tool": "fetch_url", "args": {"url": "https://example.com"}}\n```'
+        self.assertEqual(askcli.parse_tool_call(fenced)["tool"], "fetch_url")
+        # Some models send args as a JSON string instead of an object.
+        as_string = '{"tool":"fetch_url","args":"{\\"url\\":\\"https://a.b\\"}"}'
+        self.assertEqual(askcli.parse_tool_call(as_string)["args"], {"url": "https://a.b"})
+        # A plain answer is not a tool call, and neither is a command JSON.
+        self.assertIsNone(askcli.parse_tool_call("그냥 답변입니다."))
+        self.assertIsNone(askcli.parse_tool_call('{"command": "echo hi", "explanation": "설명"}'))
+        # An unknown tool reaches run_tool, which hands the model an error.
+        self.assertIn("알 수 없는 도구", askcli.run_tool("rm_rf", {}))
+
+    def test_fetch_guard_refuses_local_and_non_http(self):
+        for url in (
+            "http://127.0.0.1:8080/",
+            "http://10.0.0.5/",
+            "http://192.168.0.1/admin",
+            "http://169.254.169.254/latest/meta-data/",
+            "file:///etc/passwd",
+            "ftp://example.com/x",
+        ):
+            with self.subTest(url=url):
+                allowed, reason = askcli._url_guard(url)
+                self.assertFalse(allowed)
+                self.assertTrue(reason)
+        allowed, reason = askcli._url_guard("https://1.1.1.1/")
+        self.assertTrue(allowed, reason)
+
+    def test_page_text_drops_scripts_and_decodes_entities(self):
+        page = ("<html><head><title>제목</title><script>alert('x')</script>"
+                "<style>p{color:red}</style></head><body><h1>본문 제목</h1>"
+                "<p>본문 &amp; 내용</p><p>둘째 줄</p></body></html>")
+        text = askcli.extract_page_text(page)
+        self.assertIn("본문 제목", text)
+        self.assertIn("본문 & 내용", text)
+        self.assertIn("둘째 줄", text)
+        self.assertNotIn("alert", text)
+        self.assertNotIn("color:red", text)
+
+    def test_ddg_html_results_are_parsed(self):
+        page = ('<div class="result"><a rel="nofollow" class="result__a" '
+                'href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fdoc&amp;rut=abc">'
+                'Example <b>Doc</b></a>'
+                '<a class="result__snippet" href="#">A short <b>snippet</b> here.</a></div>')
+        parser = askcli._DdgResultParser()
+        parser.feed(page)
+        parser.close()
+        self.assertEqual(parser.results, [{
+            "title": "Example Doc", "url": "https://example.com/doc",
+            "snippet": "A short snippet here.", "source": "DuckDuckGo",
+        }])
+        # DuckDuckGo's own links are not results.
+        self.assertEqual(askcli._ddg_target("https://duckduckgo.com/y.js?ad=1"), "")
+
+    def test_christmas_dates(self):
+        self.assertTrue(askcli.is_christmas_season(datetime(2026, 12, 1)))
+        self.assertTrue(askcli.is_christmas_season(datetime(2026, 12, 25)))
+        self.assertFalse(askcli.is_christmas_season(datetime(2026, 12, 27)))
+        self.assertFalse(askcli.is_christmas_season(datetime(2026, 7, 25)))
+        self.assertEqual(askcli.christmas_days_left(datetime(2026, 12, 20)), 5)
+        self.assertEqual(askcli.christmas_days_left(datetime(2026, 12, 25)), 0)
+        self.assertEqual(askcli.christmas_days_left(datetime(2026, 12, 26)), -1)
+
+
+class WebToolTests(ServerCase):
+    """ask -w: the model asks for a tool, ask runs it, the answer comes back."""
+
+    def test_fetch_tool_refuses_private_pages_but_still_answers(self):
+        self.write_config()
+        result = self.run_ask("MODE:TOOLFETCH", "-w")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("페이지를 가져오지 못했어", result.stdout)
+        posts = self.posts()
+        self.assertEqual(len(posts), 2, "the tool result must be sent back once")
+        self.assertIn("web_search", posts[0]["payload"]["messages"][0]["content"])
+        tool_messages = [m for m in posts[1]["payload"]["messages"]
+                         if "[fetch_url 결과" in str(m.get("content"))]
+        self.assertEqual(len(tool_messages), 1)
+        self.assertIn("내부·사설 주소", tool_messages[0]["content"])
+
+    def test_search_tool_results_are_sent_back(self):
+        config = {
+            "provider": "custom", "endpoint": self.endpoint(), "model": "test-model",
+            "api_key": "test-key", "keys": {"custom": "test-key"},
+        }
+        found = [{"title": "테스트 문서", "url": "https://example.com/doc",
+                  "snippet": "요약", "source": "mock"}]
+        original = askcli.web_search
+        askcli.web_search = lambda query, limit=5: found
+        try:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                answer, _usage, used = askcli.tool_answer("MODE:TOOLSEARCH", config)
+        finally:
+            askcli.web_search = original
+        self.assertEqual(answer, "검색 결과로 답한 최종 답변")
+        self.assertEqual(len(used), 1)
+        self.assertIn("🌐 웹 검색", out.getvalue())
+        posts = self.posts()
+        self.assertEqual(len(posts), 2)
+        self.assertIn("https://example.com/doc",
+                      json.dumps(posts[1]["payload"], ensure_ascii=False))
+
+    def test_tool_budget_ends_the_answer(self):
+        self.write_config()
+        result = self.run_ask("MODE:TOOLONLY", "-w")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("도구 호출 한도", result.stdout)
+        self.assertEqual(len(self.posts()), askcli.MAX_TOOL_ROUNDS + 1)
+
+    def test_search_flag_without_words_prints_help_only(self):
+        result = self.run_ask("-q")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("usage:", result.stdout)
+        self.assertEqual(self.posts(), [])
+
+
+class WebChatTests(ServerCase):
+
+    def test_chat_web_help_and_empty_arguments(self):
+        self.write_config()
+        result = self.run_ask("chat", stdin="/web\n/search\n/fetch\n/exit\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("웹 검색·툴 실행 모드: 꺼짐", result.stdout)
+        self.assertIn("검색어를 함께 입력하세요", result.stdout)
+        self.assertIn("주소를 함께 입력하세요", result.stdout)
+        self.assertEqual(self.posts(), [])
+
+    def test_chat_web_on_uses_tools_and_persists(self):
+        self.write_config()
+        result = self.run_ask("chat", stdin="/web on\nMODE:TOOLFETCH\n/exit\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("웹 검색·툴 실행 모드 켜짐", result.stdout)
+        self.assertIn("페이지를 가져오지 못했어", result.stdout)
+        self.assertEqual(len(self.posts()), 2)
+        saved = json.loads((Path(self.home) / "config.json").read_text(encoding="utf-8"))
+        self.assertTrue(saved.get("web_tools"))
+
+    def test_chat_fetch_refuses_a_private_url(self):
+        self.write_config()
+        result = self.run_ask("chat", stdin="/fetch http://127.0.0.1:1/\n/exit\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("내부·사설 주소", result.stdout)
+
+
+class ChristmasTests(ServerCase):
+
+    def test_christmas_flag_is_key_free_and_needs_no_config(self):
+        # self.home has no config.json: the egg must not ask for one.
+        result = self.run_ask("--christmas")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Merry Christmas", result.stdout)
+        self.assertIn("🎄", result.stdout)
+        self.assertIn("ask-cli v" + askcli.VERSION, result.stdout)
+        self.assertNotIn("\x1b", result.stdout, "piped output must stay escape-free")
+        self.assertEqual(self.posts(), [])
+
+    def test_bare_xmas_word_is_the_egg(self):
+        result = self.run_ask("xmas")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Merry Christmas", result.stdout)
+        self.assertEqual(self.posts(), [])
+
+
 class ReleaseIntegrityTests(unittest.TestCase):
     """The release files must agree with the code that ships."""
 
     def test_version_is_this_release(self):
-        self.assertEqual(askcli.VERSION, "1.3.9")
+        self.assertEqual(askcli.VERSION, "1.4.0")
 
     def test_published_checksum_matches_ask_py(self):
         digest = hashlib.sha256((ROOT / "ask.py").read_bytes()).hexdigest()

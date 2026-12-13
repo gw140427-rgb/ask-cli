@@ -4,7 +4,7 @@
 > 터미널에서 한국어로 묻고, 바로 실행하는 가장 가벼운 AI 도구.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version: 1.3.9](https://img.shields.io/badge/version-1.3.9-blue.svg)](#)
+[![Version: 1.4.0](https://img.shields.io/badge/version-1.4.0-blue.svg)](#)
 [![Python 3.7+](https://img.shields.io/badge/python-3.7+-brightgreen.svg)](https://www.python.org/)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-success.svg)](#)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Termux%20%7C%20macOS%20%7C%20WSL-orange.svg)](#)
@@ -54,6 +54,19 @@ ask› /limits
 ──────────────────────────────────────────────────────
 ```
 
+**③ 실시간 웹 검색 (v1.4 신기능)**
+
+```bash
+$ ask -w "최신 리눅스 커널 버전이 뭐야?"
+  🌐 웹 검색: 최신 리눅스 커널 버전
+  📄 페이지 열기: https://ko.wikipedia.org/wiki/리눅스_커널
+
+2026년 12월 기준 최신 안정판은 6.18 계열입니다. …
+  · 도구 2회
+
+$ ask -q 리눅스 커널          # 모델 없이 검색 결과만 (키 불필요)
+```
+
 ---
 
 ## ✨ 왜 `ask` 인가요?
@@ -62,6 +75,8 @@ ask› /limits
 - 🏠 **로컬 우선 (Local-First):** `ollama`만 있으면 API 키도, 요금도, 한도도 없습니다. 폰에서도 돕니다.
 - 📱 **안드로이드 Termux 공식 지원:** 설치 스크립트가 Termux의 `$PREFIX/bin`에 바로 넣습니다.
 - 💬 **대화형 채팅 (`ask chat`):** 여러 턴으로 이어 묻고, 세션은 `~/.config/ask/sessions/`에 저장됩니다.
+- 🌐 **실시간 웹 검색·툴 실행 (`ask -w`):** 모델이 필요하면 직접 검색하고 페이지를 읽습니다. 검색 API 키·카드 없이 무료로.
+- 🎄 **크리스마스 이스터에그:** `ask --christmas` — 12월엔 채팅 배너에 D-day가 같이 뜹니다.
 - 📊 **사용량·한도 게이지 (`--limits`):** 오늘 몇 번 불렀는지, 토큰은 얼마나 썼는지 한눈에.
 - 🧠 **2026 현역 모델 기본값:** 폐기된 모델이 걸려 있으면 새 기본값으로 자동 갱신합니다.
 - ⚡️ **빠른 응답:** Groq, Gemini 무료 티어에서 1초 안쪽 응답.
@@ -120,6 +135,7 @@ ask --config
 | `daily_limit` | `--limits` 게이지의 **참고** 하루 한도 (실제 제공자 정책과 다를 수 있음) |
 | `temperature` | 직접 넣을 때만 전송합니다 (추론 모델은 이 값을 거부하는 경우가 있음) |
 | `extra` | 엔드포인트별 추가 파라미터를 직접 넣을 때 |
+| `web_tools` | `true` 면 채팅을 켜자마자 웹 검색·툴 실행 모드로 시작합니다 (`/web on` 이 저장) |
 
 환경변수도 됩니다.
 
@@ -204,6 +220,10 @@ ask "chat 로그가 뭐야" # 'chat' 뒤에 말이 붙으면 채팅이 아니라
 | `/new` | 새 세션 시작 (지금 대화는 저장됨) |
 | `/history` | 최근 저장된 세션 10개 |
 | `/limits` | 오늘 사용량·한도 게이지 |
+| `/web [on\|off]` | 웹 검색·툴 실행 모드 켜기/끄기 |
+| `/search 질문` | 모델 없이 바로 웹 검색 (무료·키 불필요) |
+| `/fetch 주소` | 공개 페이지 본문 읽기 |
+| `/christmas` | 🎄 크리스마스 이스터에그 |
 | `/model` | 현재 모델과 제공자별 기본값 보기 |
 | `/model ollama` | 제공자 전환 (키가 없으면 로컬로) |
 | `/model gpt-6-luna` | 모델만 교체 |
@@ -214,7 +234,33 @@ ask "chat 로그가 뭐야" # 'chat' 뒤에 말이 붙으면 채팅이 아니라
 - 대화 오류(키 오류·한도 초과·타임아웃)는 채팅을 끝내지 않고 **한 줄로 알려주고 계속**됩니다.
 - 문맥은 최근 24개 메시지만 모델로 보냅니다(토큰·지연 절약).
 
-### 3. 사용량·한도 보기
+### 3. 웹 검색 · 툴 실행 모드 (`ask -w`)
+
+모델이 필요할 때 **직접 검색하고 페이지를 읽은 뒤** 답합니다. 검색 API 키도, 카드도 필요 없습니다.
+
+```bash
+ask -w "지금 최신 리눅스 커널 버전이 뭐야?"
+ask -w "NeoVM 최신 릴리즈 노트 요약해줘"
+ask -q 리눅스 커널 6.18          # 모델 없이 검색 결과만 (가장 빠르고 무료)
+```
+
+- 툴 2가지: `web_search`(DuckDuckGo Instant Answer·HTML + Wikipedia API, 키 불필요) · `fetch_url`(공개 페이지 본문을 텍스트로)
+- 모델은 `{"tool": "web_search", "args": {"query": "..."}}` 같은 JSON 한 줄로 툴을 요청하고, ask가 실행해 결과를 다시 모델에 넣습니다. 제공자별 tool-calling 스키마를 쓰지 않으므로 OpenAI 호환 엔드포인트·무료 티어·로컬 Ollama에서 그대로 동작합니다.
+- 한 질문당 도구 3라운드·6회까지. 모델이 계속 툴만 부르면 `도구 호출 한도`로 멈추고 그 사실을 밝힙니다.
+- **무료**: 검색·페이지 읽기는 키가 필요 없고, 모델은 지금 쓰는 무료 제공자(Groq·Gemini 무료 티어, NeoOS 주 40회, 로컬 Ollama)를 그대로 씁니다.
+- **안전**: `fetch_url`은 공개 http/https 주소만 엽니다 — localhost·`192.168.x.x`·`169.254.169.254`(클라우드 메타데이터)는 DNS 해석 결과까지 검사해 거부하고, 리다이렉트도 홉마다 검사합니다. 가져온 본문은 “신뢰할 수 없는 데이터”로 표시해 모델에 넣고, 터미널 제어문자는 지웁니다.
+- 채팅에서: `/web on`(다음 실행에도 유지) · `/search 질문` · `/fetch 주소` · `/web` 상태 보기.
+
+### 🎄 크리스마스 이스터에그
+
+```bash
+ask --christmas     # 또는 ask xmas, 채팅에서 /christmas
+```
+
+- 12월 1~26일에는 채팅 배너에 `🎄 크리스마스까지 D-n`이 뜨고, `/christmas`로 트리와 눈을 볼 수 있습니다.
+- 파이프·`NO_COLOR`·`ASK_NO_ANIM` 환경에서는 애니메이션 없이 한 장으로 출력합니다.
+
+### 4. 사용량·한도 보기
 
 ```bash
 ask --limits      # 또는 ask -l, 채팅 안에서는 /limits
@@ -224,7 +270,7 @@ ask --limits      # 또는 ask -l, 채팅 안에서는 /limits
 - API가 `usage`를 주면 그 값을, 없으면 글자 수로 추정해 `(추정치)`로 표시합니다.
 - `ollama`는 **무제한 (로컬 모델)** 로 나오고, 오늘 로컬 호출 수는 그대로 집계됩니다.
 
-### 4. 로컬 모델 (Ollama)
+### 5. 로컬 모델 (Ollama)
 
 ```bash
 # 1) Ollama 설치: https://ollama.com/download  (Termux 는 pkg install ollama 후 ollama serve)
@@ -240,7 +286,7 @@ ask --config      # 6번 선택
 - 다른 기기·다른 포트에서 돌리면 `ask --config` → 9번(사용자 지정)에서 URL을 넣으세요.
 - 로컬은 타임아웃이 180초로 넉넉합니다 (`config.json`의 `timeout`으로 조정).
 
-### 5. 내 서버(NeoOS) · OpenRouter
+### 6. 내 서버(NeoOS) · OpenRouter
 
 ```bash
 ask --config          # 10번 NeoOS 또는 11번 OpenRouter
@@ -255,6 +301,13 @@ ask --config          # 10번 NeoOS 또는 11번 OpenRouter
 ---
 
 ## 🆕 변경 내역
+
+### v1.4.0 — 웹 검색·툴 실행 + 🎄 (2026-12-13)
+- **`ask -w`**: 모델이 스스로 검색·페이지 읽기 — 툴 2종(`web_search`, `fetch_url`), 둘 다 키 불필요. `ask -q`는 모델 없이 검색만
+- 채팅 `/web on|off`·`/search`·`/fetch`·`/web`, 툴 실행은 `🌐 웹 검색:`·`📄 페이지 열기:` 한 줄로 표시
+- 안전: `fetch_url`은 공개 주소만(localhost·LAN·메타데이터 거부, 리다이렉트 홉마다 검사), 웹 본문은 신뢰 불가 데이터로 취급
+- 🎄 `ask --christmas`·`/christmas`: 트리·눈·D-day, 12월 채팅 배너
+- 회귀 테스트 41 → 55개, 문서·체크섬 갱신
 
 ### v1.3.9 — 버그 수정 (2026-12-11)
 **사용량·한도**
@@ -278,7 +331,7 @@ ask --config          # 10번 NeoOS 또는 11번 OpenRouter
 **문서**
 - README 배지·변경 내역이 v1.3.7에 멈춰 있던 것을 고치고 v1.3.8·v1.3.9 내역을 채웠습니다
 
-> **다음 업데이트 예고:** 다음 큰 업데이트에 **대형 기능**이 예정되어 있습니다. 1.3.9는 동작·인터페이스를 바꾸지 않는 버그 수정 릴리스입니다.
+> **예고했던 대형 기능:** v1.3.9는 버그 수정 릴리스였고, 예고대로 **v1.4.0에서 실시간 웹 검색·툴 실행 모드**가 나왔습니다. 위 v1.4.0 항목을 보세요.
 
 ### v1.3.8 — 버그·보안 수정 21건 (2026-12-08)
 **가드**
@@ -432,13 +485,18 @@ ask --config          # 10번 NeoOS 또는 11번 OpenRouter
 ```bash
 python3 -m py_compile ask.py                 # 구문
 bash -n install.sh                           # 설치 스크립트
-python3 -m unittest discover -s tests -v     # 41개 회귀 테스트
-python3 ask.py --version                     # 1.3.9
+python3 -m unittest discover -s tests -v     # 55개 회귀 테스트
+python3 ask.py --version                     # 1.4.0
 python3 ask.py --limits                      # 게이지
-ask chat  <<< $'/limits\n/new\n/help\n/exit\n'
+python3 ask.py --christmas                   # 🎄 이스터에그
+ask chat  <<< $'/limits\n/web\n/search\n/help\n/exit\n'
 ```
 
-`tests/mock_server.py`가 모의 OpenAI 호환/NeoOS 서버이고, `tests/test_ask_cli.py`가 그 서버로 실제 서브프로세스를 돌려 확인합니다. 41개 전부 통과합니다:
+`tests/mock_server.py`가 모의 OpenAI 호환/NeoOS 서버이고, `tests/test_ask_cli.py`가 그 서버로 실제 서브프로세스를 돌려 확인합니다. 55개 전부 통과합니다:
+
+- 툴 호출 파싱(펜스·문자열 args), 사설 주소 fetch 거부(localhost·LAN·메타데이터), 페이지 텍스트 추출(스크립트 제거·엔티티 복원)
+- `ask -w`의 모델→툴→모델 2왕복, 툴 결과가 다음 요청에 들어가는지, 툴 예산(3라운드) 소진 처리
+- 채팅 `/web on`(설정에 저장)·`/search` 빈 인자·`/fetch` 사설 주소 거부, `--christmas`·`xmas`가 키 없이 실행되는지
 
 - 리다이렉트 301/302/303/307/308에서 `POST` 본문·헤더 유지, 다른 포트로 가면 `Authorization` 제거
 - 위험 명령 30건 감지(우회 변형·시스템 경로 안쪽 포함), 정상 정리 13건 미감지
