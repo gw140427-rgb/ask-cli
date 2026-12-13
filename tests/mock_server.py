@@ -108,6 +108,11 @@ class Handler(BaseHTTPRequestHandler):
         self._record({"method": "GET", "path": self.path,
                       "auth": self.headers.get("Authorization"),
                       "raw_len": 0, "payload": {}})
+        if self.path.startswith("/page"):
+            body = ("<!DOCTYPE html><html><head><title>테스트 문서</title>"
+                    "<script>alert('x')</script></head><body>"
+                    "<h1>본문 제목</h1><p>본문 &amp; 내용입니다.</p></body></html>")
+            return self._send(200, body, content_type="text/html; charset=utf-8")
         self._send(200, {"ok": True, "provider": "mock"})
 
     def do_POST(self):
@@ -132,18 +137,35 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         messages = payload.get("messages") or []
-        last = ""
-        for message in messages:
-            if isinstance(message, dict) and message.get("role") == "user":
-                last = str(message.get("content") or "")
+        latest = [str(message.get("content") or "") for message in messages if isinstance(message, dict)]
         mode = ""
-        for token in last.split():
-            if token.startswith("MODE:"):
-                mode = token[5:]
-                break
+        # Every message is scanned: in the v1.4.0 tool loop the retry's last
+        # message is the tool result, so the MODE token lives in history.
+        for text in latest:
+            for token in text.split():
+                if token.startswith("MODE:"):
+                    mode = token[5:]
+                    break
 
         def command(body):
             return self._send(200, self._chat_body(payload, json.dumps(body, ensure_ascii=False)))
+
+        # v1.4.0 tool loop: the first request gets a tool call, and the retry
+        # (which carries the tool result as its last message) gets the answer.
+        latest = [str(message.get("content") or "") for message in messages if isinstance(message, dict)]
+        saw_tool_result = any("[web_search 결과" in text or "[fetch_url 결과" in text for text in latest)
+        if mode == "TOOLSEARCH":
+            if saw_tool_result:
+                return self._send(200, self._chat_body(payload, "검색 결과로 답한 최종 답변"))
+            return command({"tool": "web_search", "args": {"query": "mock 쿼리"}})
+        if mode == "TOOLFETCH":
+            if saw_tool_result:
+                return self._send(200, self._chat_body(payload, "페이지를 가져오지 못했어 (mock)"))
+            port = self.server.server_address[1]
+            return command({"tool": "fetch_url", "args": {"url": f"http://127.0.0.1:{port}/page"}})
+        if mode == "TOOLONLY":
+            # An endless tool caller: the round cap must still end the answer.
+            return command({"tool": "fetch_url", "args": {"url": "http://127.0.0.1:9/loop"}})
 
         if mode == "COMMAND":
             return command(DEFAULT_COMMAND)
