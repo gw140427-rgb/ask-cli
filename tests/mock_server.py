@@ -184,6 +184,9 @@ class Handler(BaseHTTPRequestHandler):
             })
         if mode == "ANSI":
             return self._send(200, self._chat_body(payload, "\x1b[2J\x1b[H\x1b[31m안녕\x1b[0m"))
+        if mode in ("EMPTYUSAGE", "EMPTYNOUSAGE"):
+            body = self._chat_body(payload, None, finish_reason="length", usage=mode == "EMPTYUSAGE")
+            return self._send(200, body)
         if mode == "ERRORSTRING":
             # The live NeoOS 502 shape: human text in "message", code in "error".
             return self._send(502, {

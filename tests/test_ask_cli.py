@@ -352,6 +352,22 @@ class RedirectTests(ServerCase):
 
 class ErrorAndProviderTests(ServerCase):
 
+    def test_empty_reply_keeps_reported_tokens_without_estimating_or_retrying(self):
+        self.write_config()
+        for mode in ("EMPTYUSAGE", "EMPTYNOUSAGE"):
+            result = self.run_ask("MODE:" + mode)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("빈 응답", result.stderr)
+        self.assertEqual(len(self.state.all()), 2)
+
+        limits = self.run_ask("--limits")
+        self.assertIn("성공 0 / 실패 2", limits.stdout)
+        self.assertIn("입력 11 / 출력 7", limits.stdout)
+        self.assertIn("API 보고값", limits.stdout)
+        day, = json.loads((Path(self.home) / "usage.json").read_text(encoding="utf-8")).values()
+        self.assertEqual(day["total"], day["by_provider"]["custom"])
+        self.assertEqual(day["by_model"], {"test-model": 2})
+
     def test_gateway_error_keeps_korean_message_and_upstream_status(self):
         self.write_config()
         result = self.run_ask("MODE:ERRORSTRING")
