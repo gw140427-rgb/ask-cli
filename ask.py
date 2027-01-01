@@ -1309,14 +1309,15 @@ def _network_chat(messages, config):
         content = text if isinstance(text, str) else ""
     if not isinstance(content, str):
         content = ""
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
     if not content.strip():
-        record_usage(provider, model, ok=False, prompt_chars=prompt_chars)
+        # A length-limited response can consume tokens without producing visible text.
+        record_usage(provider, model, ok=False, usage=usage, prompt_chars=prompt_chars)
         raise AskError(f"모델이 빈 응답을 돌려줬습니다 (모델: {model}) — /model 로 다른 모델을 시도해 보세요.")
     if isinstance(choices, list) and choices and isinstance(choices[0], dict) \
             and choices[0].get("finish_reason") == "length":
         warn("응답이 최대 길이에서 잘렸습니다 — 답이 중간에 끊겼을 수 있습니다.")
 
-    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
     record_usage(
         provider, model, ok=True, usage=usage,
         prompt_chars=prompt_chars, answer_chars=len(content),
